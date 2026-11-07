@@ -48,6 +48,8 @@ type volumeState struct {
 	VolumeID  string `json:"volumeId"`
 	Pool      string `json:"pool"`
 	Container string `json:"container"`
+	// SnapEpoch is set for a volume that is a read-only snapshot of Container.
+	SnapEpoch string `json:"snapEpoch,omitempty"`
 	Mount     string `json:"mount"`
 	// StagingTarget is kubelet's staging path (the "globalmount"). Versions before
 	// 2026-10-03 bound Mount there; after a restart such a bind is a dead FUSE mount
@@ -216,10 +218,14 @@ func (d *Driver) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRe
 	// Start is idempotent and is the only thing that knows whether the mount is
 	// really there; a Running() check here would publish a directory that dfuse
 	// failed to mount.
-	if err := d.cfg.Fuse.Start(ctx, pool, cont, mnt); err != nil {
-		return nil, status.Errorf(codes.Internal, "dfuse %s/%s at %s: %v", pool, cont, mnt, err)
+	src := FuseSource{Pool: pool, Container: cont, SnapEpoch: vc[ctxSnapEpoch]}
+	if src.SnapEpoch != "" && !readOnlyCapability(req.GetVolumeCapability()) {
+		return nil, status.Errorf(codes.InvalidArgument, "volume %s is snapshot %s of a container and can only be used read-only", id, src.SnapEpoch)
 	}
-	if err := d.saveState(volumeState{VolumeID: id, Pool: pool, Container: cont, Mount: mnt,
+	if err := d.cfg.Fuse.Start(ctx, src, mnt); err != nil {
+		return nil, status.Errorf(codes.Internal, "dfuse %s at %s: %v", src, mnt, err)
+	}
+	if err := d.saveState(volumeState{VolumeID: id, Pool: pool, Container: cont, SnapEpoch: src.SnapEpoch, Mount: mnt,
 		StagingTarget: req.GetStagingTargetPath()}); err != nil {
 		return nil, status.Errorf(codes.Internal, "record state: %v", err)
 	}
@@ -228,7 +234,7 @@ func (d *Driver) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRe
 	// (HasMountRefs), so a bind of our dfuse mount meant NodeUnstage was never called and
 	// every deleted PVC leaked dfuse and kept the container open (CI cluster, 2026-10-03).
 	// Publish binds from our path; the staging path stays a plain directory.
-	klog.InfoS("staged", "volume", id, "pool", pool, "container", cont, "mount", mnt)
+	klog.InfoS("staged", "volume", id, "pool", pool, "container", cont, "snapEpoch", src.SnapEpoch, "mount", mnt)
 	return &csi.NodeStageVolumeResponse{}, nil
 }
 
@@ -273,14 +279,17 @@ func (d *Driver) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolu
 		if err != nil {
 			return nil, status.Errorf(codes.FailedPrecondition, "volume %s is not staged on this node", id)
 		}
-		if err := d.cfg.Fuse.Start(ctx, s.Pool, s.Container, mnt); err != nil {
+		if err := d.cfg.Fuse.Start(ctx, s.source(), mnt); err != nil {
 			return nil, status.Errorf(codes.Internal, "dfuse: %v", err)
 		}
 	}
-	if err := d.bind(mnt, req.GetTargetPath(), req.GetReadonly()); err != nil {
+	// a snapshot is read-only whatever the pod asks: dfuse already refuses writes,
+	// the read-only bind makes it EROFS instead of a FUSE error
+	readonly := req.GetReadonly() || req.GetVolumeContext()[ctxSnapEpoch] != ""
+	if err := d.bind(mnt, req.GetTargetPath(), readonly); err != nil {
 		return nil, status.Errorf(codes.Internal, "bind %s -> %s: %v", mnt, req.GetTargetPath(), err)
 	}
-	klog.InfoS("published", "volume", id, "target", req.GetTargetPath(), "readonly", req.GetReadonly())
+	klog.InfoS("published", "volume", id, "target", req.GetTargetPath(), "readonly", readonly)
 	return &csi.NodePublishVolumeResponse{}, nil
 }
 
@@ -303,10 +312,24 @@ func notMountedErr(err error) bool {
 		strings.Contains(msg, "no mount point specified")
 }
 
+func (s *volumeState) source() FuseSource {
+	return FuseSource{Pool: s.Pool, Container: s.Container, SnapEpoch: s.SnapEpoch}
+}
+
+// readOnlyCapability reports whether the capability only reads: a snapshot volume
+// cannot be staged for a writer.
+func readOnlyCapability(c *csi.VolumeCapability) bool {
+	switch c.GetAccessMode().GetMode() {
+	case csi.VolumeCapability_AccessMode_SINGLE_NODE_READER_ONLY, csi.VolumeCapability_AccessMode_MULTI_NODE_READER_ONLY:
+		return true
+	}
+	return false
+}
+
 // recoverOne brings one recorded mount back. The staging path is not rebound (see
 // NodeStageVolume); dead binds an older version left there are cleared before this runs.
 func (d *Driver) recoverOne(ctx context.Context, s *volumeState) error {
-	if err := d.cfg.Fuse.Start(ctx, s.Pool, s.Container, s.Mount); err != nil {
+	if err := d.cfg.Fuse.Start(ctx, s.source(), s.Mount); err != nil {
 		return err
 	}
 	klog.InfoS("recovered dfuse mount", "volume", s.VolumeID, "pool", s.Pool, "container", s.Container)

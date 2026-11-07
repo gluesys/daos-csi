@@ -38,6 +38,11 @@ func rwx() *csi.VolumeCapability {
 		AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER}}
 }
 
+func rox() *csi.VolumeCapability {
+	return &csi.VolumeCapability{AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
+		AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_READER_ONLY}}
+}
+
 func newTestDriver(t *testing.T, crs *fakeCRs, fuse *fakeFuse, mounts *fakeMounts) *Driver {
 	d, err := New(Config{Endpoint: "unix://" + filepath.Join(t.TempDir(), "csi.sock"), NodeID: "node-a", Containers: crs, Namespace: "daos-csi",
 		Mounter: mounts, Fuse: fuse, StagingDir: t.TempDir()})
@@ -156,7 +161,7 @@ func TestNodeStagePublishAndRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	mnt := d.stagePath("pvc-1")
-	if got := fuse.running[mnt]; got != [2]string{"pu", "cu"} {
+	if got := fuse.running[mnt]; got != (FuseSource{Pool: "pu", Container: "cu"}) {
 		t.Fatalf("dfuse must use UUIDs when present: %v", got)
 	}
 	// kubelet refuses UnmountDevice while the staging path has a mount reference outside its
@@ -547,5 +552,46 @@ func TestRecoveryRetriesUntilDfuseComesBack(t *testing.T) {
 	}
 	if _, ok := mounts.mounts[staging]; ok {
 		t.Fatalf("recovery must not bind the staging path: %v", mounts.mounts)
+	}
+}
+
+// A PV daos-operator creates for a DaosContainerSnapshot carries snapshotEpoch: dfuse must
+// mount that snapshot (--snap-epoch), only for readers, read-only even when the pod does
+// not ask, and a plugin restart must bring the snapshot back, not the live container.
+func TestNodeStagesASnapshotReadOnly(t *testing.T) {
+	ctx := context.Background()
+	fuse, mounts := newFakeFuse(), newFakeMounts()
+	d := newTestDriver(t, newFakeCRs(), fuse, mounts)
+	staging, target := filepath.Join(t.TempDir(), "staging"), filepath.Join(t.TempDir(), "target")
+	vc := map[string]string{ctxPool: "kv", ctxContainer: "c1", ctxPoolUUID: "pu", ctxContUUID: "cu", ctxSnapEpoch: "1234"}
+
+	_, err := d.NodeStageVolume(ctx, &csi.NodeStageVolumeRequest{VolumeId: "snap-1", StagingTargetPath: staging, VolumeCapability: rwx(), VolumeContext: vc})
+	if status.Code(err) != codes.InvalidArgument || fuse.starts != 0 {
+		t.Fatalf("a writer must be refused before dfuse runs: %v starts=%d", err, fuse.starts)
+	}
+	if _, err := d.NodeStageVolume(ctx, &csi.NodeStageVolumeRequest{VolumeId: "snap-1", StagingTargetPath: staging, VolumeCapability: rox(), VolumeContext: vc}); err != nil {
+		t.Fatal(err)
+	}
+	mnt := d.stagePath("snap-1")
+	if got := fuse.running[mnt]; got != (FuseSource{Pool: "pu", Container: "cu", SnapEpoch: "1234"}) {
+		t.Fatalf("dfuse must mount the snapshot: %v", got)
+	}
+	if _, err := d.NodePublishVolume(ctx, &csi.NodePublishVolumeRequest{VolumeId: "snap-1", StagingTargetPath: staging, TargetPath: target,
+		VolumeCapability: rox(), VolumeContext: vc, Readonly: false}); err != nil {
+		t.Fatal(err)
+	}
+	if o := strings.Join(mounts.opts[target], ","); o != "bind,ro" {
+		t.Fatalf("a snapshot is bound read-only whatever the pod asks: %q", o)
+	}
+	if st, err := d.loadState("snap-1"); err != nil || st.SnapEpoch != "1234" {
+		t.Fatalf("state must remember the epoch for recovery: %+v %v", st, err)
+	}
+	fuse2 := newFakeFuse()
+	d2, _ := New(Config{Endpoint: "unix:///tmp/x.sock", NodeID: "node-a", Containers: newFakeCRs(), Namespace: "n", Mounter: mounts, Fuse: fuse2, StagingDir: d.cfg.StagingDir})
+	if err := d2.recoverMounts(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := fuse2.running[mnt]; got.SnapEpoch != "1234" {
+		t.Fatalf("recovery must mount the snapshot again, not the live container: %v", got)
 	}
 }

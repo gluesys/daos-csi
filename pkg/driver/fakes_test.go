@@ -88,15 +88,19 @@ func (f *fakeCRs) GetPool(_ context.Context, name string) (*PoolStatus, error) {
 // fakeMounts records bind mounts; fakeFuse records dfuse processes.
 type fakeMounts struct {
 	mu     sync.Mutex
-	mounts map[string]string // target -> source
+	mounts map[string]string   // target -> source
+	opts   map[string][]string // target -> mount options
 }
 
-func newFakeMounts() *fakeMounts { return &fakeMounts{mounts: map[string]string{}} }
+func newFakeMounts() *fakeMounts {
+	return &fakeMounts{mounts: map[string]string{}, opts: map[string][]string{}}
+}
 
-func (m *fakeMounts) Mount(source, target, _ string, _ []string) error {
+func (m *fakeMounts) Mount(source, target, _ string, options []string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.mounts[target] = source
+	m.opts[target] = options
 	return nil
 }
 
@@ -119,16 +123,16 @@ func (m *fakeMounts) IsLikelyNotMountPoint(file string) (bool, error) {
 
 type fakeFuse struct {
 	mu      sync.Mutex
-	running map[string][2]string // mountpoint -> pool, container
+	running map[string]FuseSource // mountpoint -> source
 	starts  int
 	fail    bool
 	// failTimes makes the next N Start calls fail (an agent that is not answering yet)
 	failTimes int
 }
 
-func newFakeFuse() *fakeFuse { return &fakeFuse{running: map[string][2]string{}} }
+func newFakeFuse() *fakeFuse { return &fakeFuse{running: map[string]FuseSource{}} }
 
-func (f *fakeFuse) Start(_ context.Context, pool, container, mountpoint string) error {
+func (f *fakeFuse) Start(_ context.Context, src FuseSource, mountpoint string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.fail {
@@ -142,7 +146,7 @@ func (f *fakeFuse) Start(_ context.Context, pool, container, mountpoint string) 
 		return nil // Start is idempotent: a live mount is left alone
 	}
 	f.starts++
-	f.running[mountpoint] = [2]string{pool, container}
+	f.running[mountpoint] = src
 	return nil
 }
 

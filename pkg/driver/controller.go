@@ -47,12 +47,15 @@ const (
 	ParamDestroyOnDele = "destroyOnDelete" // "true" (default): PV delete destroys the DAOS container
 
 	// volume context keys handed to the node plugin
-	ctxPool          = "pool"
-	ctxContainer     = "container"
-	ctxPoolUUID      = "poolUUID"
-	ctxContUUID      = "containerUUID"
-	ctxNamespace     = "namespace"
-	ctxCRName        = "crName"
+	ctxPool      = "pool"
+	ctxContainer = "container"
+	ctxPoolUUID  = "poolUUID"
+	ctxContUUID  = "containerUUID"
+	ctxNamespace = "namespace"
+	ctxCRName    = "crName"
+	// ctxSnapEpoch makes a (static) volume a read-only view of that snapshot of the
+	// container; daos-operator sets it on the PVs it creates for a DaosContainerSnapshot
+	ctxSnapEpoch     = "snapshotEpoch"
 	createWaitBudget = 20 * time.Second
 	createPoll       = 2 * time.Second
 )

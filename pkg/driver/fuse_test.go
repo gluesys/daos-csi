@@ -44,13 +44,13 @@ func TestDfuseRunnerForgetsAProcessThatNeverMounted(t *testing.T) {
 	r.Bin, r.Timeout = fake, 300*time.Millisecond
 	mnt := filepath.Join(dir, "m")
 
-	if err := r.Start(context.Background(), "p", "c", mnt); err == nil {
+	if err := r.Start(context.Background(), FuseSource{Pool: "p", Container: "c"}, mnt); err == nil {
 		t.Fatal("Start must fail when dfuse never mounts")
 	}
 	if r.Running(mnt) {
 		t.Fatal("a dfuse that never mounted must not stay tracked")
 	}
-	if err := r.Start(context.Background(), "p", "c", mnt); err == nil {
+	if err := r.Start(context.Background(), FuseSource{Pool: "p", Container: "c"}, mnt); err == nil {
 		t.Fatal("the retry must run dfuse again, not report the old process as mounted")
 	}
 }
@@ -86,7 +86,7 @@ func TestDfuseRunnerClearsAStaleMountBeforeCreatingTheDirectory(t *testing.T) {
 
 	// it still fails (the fake dfuse never mounts), but only after getting past
 	// the stale path
-	if err := r.Start(context.Background(), "p", "c", mnt); err == nil {
+	if err := r.Start(context.Background(), FuseSource{Pool: "p", Container: "c"}, mnt); err == nil {
 		t.Fatal("Start must fail when dfuse never mounts")
 	}
 	fi, err := os.Stat(mnt)
@@ -119,7 +119,7 @@ func TestDfuseRunnerSerializesStartsPerMountpoint(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := 0; i < 3; i++ {
 		wg.Add(1)
-		go func() { defer wg.Done(); _ = r.Start(context.Background(), "p", "c", mnt) }()
+		go func() { defer wg.Done(); _ = r.Start(context.Background(), FuseSource{Pool: "p", Container: "c"}, mnt) }()
 	}
 	wg.Wait()
 	b, _ := os.ReadFile(log)
@@ -134,5 +134,37 @@ func TestDfuseRunnerSerializesStartsPerMountpoint(t *testing.T) {
 		if c-a < int64(150*time.Millisecond) {
 			t.Fatalf("spawns %d and %d overlapped (%d ms apart)", i-1, i, (c-a)/1e6)
 		}
+	}
+}
+
+// dfuse gets --snap-epoch for a snapshot source, and nothing extra for a container.
+func TestDfuseRunnerPassesTheSnapshotEpoch(t *testing.T) {
+	dir := t.TempDir()
+	argsFile := filepath.Join(dir, "args")
+	fake := filepath.Join(dir, "fake-dfuse")
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\necho \"$@\" >> "+argsFile+"\nexec sleep 5\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r := NewDfuseRunner(neverMounted{}, "--disable-caching")
+	r.Bin, r.Timeout = fake, 300*time.Millisecond
+	_ = r.Start(context.Background(), FuseSource{Pool: "p", Container: "c", SnapEpoch: "99"}, filepath.Join(dir, "s"))
+	_ = r.Start(context.Background(), FuseSource{Pool: "p", Container: "c"}, filepath.Join(dir, "m"))
+	var got []byte
+	for i := 0; i < 50; i++ { // the fake writes its arguments asynchronously
+		got, _ = os.ReadFile(argsFile)
+		if strings.Count(string(got), "\n") >= 2 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	lines := strings.Split(strings.TrimSpace(string(got)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("want two dfuse runs, got %q", got)
+	}
+	if !strings.Contains(lines[0], "--snap-epoch 99 --disable-caching") {
+		t.Fatalf("snapshot run: %q", lines[0])
+	}
+	if strings.Contains(lines[1], "--snap-epoch") {
+		t.Fatalf("container run must not get --snap-epoch: %q", lines[1])
 	}
 }
