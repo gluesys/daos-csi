@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Gluesys Co., Ltd.
 #
-# Controller: csi-provisioner and csi-snapshotter sidecars + daos-csi --mode
+# Controller: csi-provisioner, csi-snapshotter and csi-resizer sidecars + daos-csi --mode
 # controller. It only talks to the Kubernetes API (DaosContainer and
 # DaosContainerSnapshot CRs), so it needs no DAOS access. csi-snapshotter needs
 # the VolumeSnapshot CRDs and snapshot-controller (kubernetes-csi/external-snapshotter),
@@ -43,6 +43,22 @@ spec:
             - --leader-election
             - --leader-election-namespace=$(NAMESPACE)
             - --timeout=60s
+            - --v=2
+          env:
+            - name: NAMESPACE
+              valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+          volumeMounts:
+            - {name: socket, mountPath: /csi}
+        # PVC growth moves the DaosContainer's spec.spaceLimit (a container quota in the
+        # extended edition of DAOS); nothing to do on the nodes
+        - name: csi-resizer
+          image: registry.k8s.io/sig-storage/csi-resizer:v1.13.2
+          args:
+            - --csi-address=/csi/csi.sock
+            - --leader-election
+            - --leader-election-namespace=$(NAMESPACE)
+            - --timeout=60s
+            - --handle-volume-inuse-error=false
             - --v=2
           env:
             - name: NAMESPACE

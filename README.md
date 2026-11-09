@@ -64,7 +64,15 @@ NodeStageVolume 1.06s(dfuse over ofi+verbs) → Publish → 쓰기·읽기 → U
 - 필요한 것: VolumeSnapshot CRD 와 snapshot-controller(kubernetes-csi/external-snapshotter, 클러스터에 한 번), controller 의
   `csi-snapshotter` 사이드카(`deploy/controller.yaml`), `deploy/volumesnapshotclass.yaml`(kustomization 밖 — CRD 가 있어야 적용된다).
 
+## 용량 제한 (spaceLimit) · 볼륨 확장
+- `CreateVolume` 은 PVC 요청 크기를 DaosContainer `spec.spaceLimit` 으로 넘긴다(StorageClass `spaceLimit: "false"` 면 넘기지 않는다).
+  daos-operator 가 `daos cont query` 로 판을 보고, **exastor 확장판 DAOS** 일 때만 `space_limit` 컨테이너 쿼터를 건다(새 컨테이너는
+  한도가 걸린 뒤 Ready). **상류 DAOS 는 컨테이너 쿼터가 없어** 무시되고 operator 가 `SpaceLimit=Unsupported` 로 알린다 — 용량은 풀 단위.
+- `ControllerExpandVolume`(EXPAND_VOLUME, 온라인): DaosContainer 의 용량 기록과, `spaceLimit` 이 있으면 그 값을 새 크기로 바꾼다.
+  operator 가 마운트된 채로 `set-prop` 한다. 노드 단계는 없다(dfuse 는 크기 조정이 없다). 스냅샷 읽기 전용 볼륨은 컨테이너가 없어 늘릴 수 없다(NotFound).
+  `deploy/controller.yaml` 의 `csi-resizer` 사이드카와 StorageClass `allowVolumeExpansion: true` 가 필요하다.
+
 ## 알려진 제한 (Phase 2)
 - 노드 플러그인 재시작·업그레이드 중 그 노드의 DAOS PV I/O 가 끊긴다(FUSE). 상태 파일로 자동 재마운트한다.
-- 용량은 컨테이너가 아니라 풀에서 강제된다(DAOS 2.8). `CreateVolume` 은 풀 free 보다 큰 요청만 거부한다.
+- 상류 DAOS 2.8 에서는 용량이 컨테이너가 아니라 풀에서 강제된다(확장판은 `spaceLimit`). `CreateVolume` 은 풀 free 보다 큰 요청만 거부한다.
 - 노드 플러그인은 hostNetwork·privileged·`/dev` 마운트(fabric, FUSE). RDMA 디바이스 플러그인 전환은 operator 와 함께.

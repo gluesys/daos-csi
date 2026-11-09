@@ -46,6 +46,10 @@ const (
 	ParamCsum          = "csum"            // checksum, default crc32
 	ParamNamespace     = "namespace"       // where DaosContainer CRs go (default: driver --namespace)
 	ParamDestroyOnDele = "destroyOnDelete" // "true" (default): PV delete destroys the DAOS container
+	// ParamSpaceLimit "true" (default) asks daos-operator to cap the container at the
+	// requested size (DaosContainer spec.spaceLimit). Only the exastor extended edition
+	// of DAOS enforces it; upstream DAOS ignores it (capacity is per pool there).
+	ParamSpaceLimit = "spaceLimit"
 
 	// volume context keys handed to the node plugin
 	ctxPool      = "pool"
@@ -68,6 +72,7 @@ func (d *Driver) ControllerGetCapabilities(context.Context, *csi.ControllerGetCa
 		csi.ControllerServiceCapability_RPC_CREATE_DELETE_VOLUME,
 		csi.ControllerServiceCapability_RPC_GET_CAPACITY,
 		csi.ControllerServiceCapability_RPC_CREATE_DELETE_SNAPSHOT,
+		csi.ControllerServiceCapability_RPC_EXPAND_VOLUME,
 	}
 	out := make([]*csi.ControllerServiceCapability, 0, len(caps))
 	for _, c := range caps {
@@ -140,6 +145,9 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 	spec := ContainerSpec{Namespace: ns, Name: name, PoolRef: poolName, Label: containerLabel(name), Type: "POSIX", VolumeID: name,
 		FileOclass: p[ParamOclass], DirOclass: p[ParamDirOclass], Checksum: p[ParamCsum],
 		CapacityBytes: req.GetCapacityRange().GetRequiredBytes(), RestoreFrom: restoreFrom}
+	if !strings.EqualFold(p[ParamSpaceLimit], "false") {
+		spec.SpaceLimitBytes = spec.CapacityBytes
+	}
 	if !labelRe.MatchString(spec.Label) {
 		return nil, status.Errorf(codes.InvalidArgument, "%q is not a valid DAOS container label", spec.Label)
 	}
@@ -472,4 +480,33 @@ func (d *Driver) volumeFromSnapshot(ctx context.Context, req *csi.CreateVolumeRe
 			ctxSnapEpoch: st.Epoch, ParamDestroyOnDele: "false",
 		},
 	}}, nil
+}
+
+// ControllerExpandVolume moves the volume's size: the capacity annotation, and
+// spec.spaceLimit when the volume was created with one, which daos-operator
+// sets in DAOS online (extended edition). Nothing happens on the nodes: dfuse
+// needs no resize. A read-only volume from a snapshot has no container and
+// cannot grow.
+func (d *Driver) ControllerExpandVolume(ctx context.Context, req *csi.ControllerExpandVolumeRequest) (*csi.ControllerExpandVolumeResponse, error) {
+	id := req.GetVolumeId()
+	if id == "" {
+		return nil, status.Error(codes.InvalidArgument, "volume id is required")
+	}
+	want := req.GetCapacityRange().GetRequiredBytes()
+	if want <= 0 {
+		return nil, status.Error(codes.InvalidArgument, "capacity range with required bytes is required")
+	}
+	if lim := req.GetCapacityRange().GetLimitBytes(); lim > 0 && lim < want {
+		return nil, status.Errorf(codes.InvalidArgument, "limit %d is below required %d", lim, want)
+	}
+	ns, name := d.splitID(id)
+	found, err := d.cfg.Containers.ExpandContainer(ctx, ns, name, want)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "expand DaosContainer %s/%s: %v", ns, name, err)
+	}
+	if !found {
+		return nil, status.Errorf(codes.NotFound, "volume %s has no DaosContainer (a read-only volume from a snapshot cannot grow)", id)
+	}
+	klog.InfoS("volume expanded", "volume", id, "bytes", want)
+	return &csi.ControllerExpandVolumeResponse{CapacityBytes: want, NodeExpansionRequired: false}, nil
 }

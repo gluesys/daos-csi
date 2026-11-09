@@ -67,6 +67,9 @@ type ContainerSpec struct {
 	VolumeID        string
 	Labels          map[string]string
 	CapacityBytes   int64
+	// SpaceLimitBytes, when > 0, becomes spec.spaceLimit (container quota,
+	// enforced by the extended edition of DAOS only).
+	SpaceLimitBytes int64
 	// RestoreFrom names a DaosContainerSnapshot in Namespace the operator copies
 	// into the new container before it is Ready (spec.restoreFrom).
 	RestoreFrom string
@@ -125,6 +128,9 @@ type ContainerClient interface {
 	DeleteSnapshot(ctx context.Context, ns, name string) error
 	// VolumesOfSnapshot lists the PVs of this driver mounting that snapshot.
 	VolumesOfSnapshot(ctx context.Context, driver, containerUUID, epoch string) ([]string, error)
+	// ExpandContainer records the new size on the DaosContainer (and its
+	// spec.spaceLimit, if it has one); false when there is no such container.
+	ExpandContainer(ctx context.Context, ns, name string, bytes int64) (bool, error)
 }
 
 // DynamicClient is the real ContainerClient.
@@ -159,6 +165,9 @@ func (c *DynamicClient) CreateContainer(ctx context.Context, s ContainerSpec) er
 			p[k] = v
 		}
 		spec["properties"] = p
+	}
+	if s.SpaceLimitBytes > 0 {
+		spec["spaceLimit"] = strconv.FormatInt(s.SpaceLimitBytes, 10)
 	}
 	if s.RestoreFrom != "" {
 		spec["restoreFrom"] = map[string]any{"snapshotRef": s.RestoreFrom}
@@ -238,6 +247,32 @@ func (c *DynamicClient) DeleteContainer(ctx context.Context, ns, name string, de
 		return nil
 	}
 	return err
+}
+
+func (c *DynamicClient) ExpandContainer(ctx context.Context, ns, name string, bytes int64) (bool, error) {
+	res := c.Dyn.Resource(gvrContainer).Namespace(ns)
+	u, err := res.Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	ann := u.GetAnnotations()
+	if ann == nil {
+		ann = map[string]string{}
+	}
+	ann[AnnotationCapacity] = strconv.FormatInt(bytes, 10)
+	u.SetAnnotations(ann)
+	if _, has, _ := unstructured.NestedFieldNoCopy(u.Object, "spec", "spaceLimit"); has {
+		if err := unstructured.SetNestedField(u.Object, strconv.FormatInt(bytes, 10), "spec", "spaceLimit"); err != nil {
+			return false, err
+		}
+	}
+	if _, err := res.Update(ctx, u, metav1.UpdateOptions{}); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (c *DynamicClient) GetPool(ctx context.Context, name string) (*PoolStatus, error) {

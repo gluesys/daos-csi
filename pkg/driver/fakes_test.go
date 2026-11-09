@@ -125,6 +125,21 @@ func (f *fakeCRs) VolumesOfSnapshot(_ context.Context, _, _, _ string) ([]string
 	return f.snapVolumes, nil
 }
 
+func (f *fakeCRs) ExpandContainer(_ context.Context, ns, name string, bytes int64) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s, ok := f.containers[key(ns, name)]
+	if !ok {
+		return false, nil
+	}
+	s.CapacityBytes = bytes
+	if s.SpaceLimitBytes > 0 {
+		s.SpaceLimitBytes = bytes
+	}
+	f.containers[key(ns, name)] = s
+	return true, nil
+}
+
 func (f *fakeCRs) DeleteContainer(_ context.Context, ns, name string, destroy bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()

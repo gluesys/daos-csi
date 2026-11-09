@@ -697,3 +697,52 @@ func TestSnapshotsAndRestores(t *testing.T) {
 		t.Fatal("DeleteSnapshot must delete the DaosContainerSnapshot")
 	}
 }
+
+// A volume asks daos-operator for a container quota of its size (spec.spaceLimit, enforced
+// by the extended edition of DAOS only), unless the StorageClass says spaceLimit: "false";
+// growing the PVC moves that limit online.
+func TestSpaceLimitAndExpansion(t *testing.T) {
+	ctx := context.Background()
+	crs := newFakeCRs()
+	d := newTestDriver(t, crs, newFakeFuse(), newFakeMounts())
+	gi := int64(1 << 30)
+	if _, err := d.CreateVolume(ctx, &csi.CreateVolumeRequest{Name: "pvc-q", VolumeCapabilities: []*csi.VolumeCapability{rwx()},
+		CapacityRange: &csi.CapacityRange{RequiredBytes: gi}, Parameters: map[string]string{ParamPool: "kv"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := crs.containers[key("daos-csi", "pvc-q")].SpaceLimitBytes; got != gi {
+		t.Fatalf("the requested size must become spec.spaceLimit: %d", got)
+	}
+	if _, err := d.CreateVolume(ctx, &csi.CreateVolumeRequest{Name: "pvc-nq", VolumeCapabilities: []*csi.VolumeCapability{rwx()},
+		CapacityRange: &csi.CapacityRange{RequiredBytes: gi}, Parameters: map[string]string{ParamPool: "kv", ParamSpaceLimit: "false"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := crs.containers[key("daos-csi", "pvc-nq")].SpaceLimitBytes; got != 0 {
+		t.Fatalf("spaceLimit: \"false\" must not set a limit: %d", got)
+	}
+
+	caps, _ := d.ControllerGetCapabilities(ctx, &csi.ControllerGetCapabilitiesRequest{})
+	plug, _ := d.GetPluginCapabilities(ctx, &csi.GetPluginCapabilitiesRequest{})
+	if !strings.Contains(caps.String(), "EXPAND_VOLUME") || !strings.Contains(plug.String(), "ONLINE") {
+		t.Fatalf("online expansion must be advertised: %v %v", caps, plug)
+	}
+	r, err := d.ControllerExpandVolume(ctx, &csi.ControllerExpandVolumeRequest{VolumeId: "pvc-q", CapacityRange: &csi.CapacityRange{RequiredBytes: 2 * gi}})
+	if err != nil || r.GetCapacityBytes() != 2*gi || r.GetNodeExpansionRequired() {
+		t.Fatalf("expand: %v %v", r, err)
+	}
+	if c := crs.containers[key("daos-csi", "pvc-q")]; c.SpaceLimitBytes != 2*gi || c.CapacityBytes != 2*gi {
+		t.Fatalf("the limit and the recorded size must follow: %+v", c)
+	}
+	if _, err := d.ControllerExpandVolume(ctx, &csi.ControllerExpandVolumeRequest{VolumeId: "pvc-nq", CapacityRange: &csi.CapacityRange{RequiredBytes: 2 * gi}}); err != nil {
+		t.Fatal(err)
+	}
+	if c := crs.containers[key("daos-csi", "pvc-nq")]; c.SpaceLimitBytes != 0 || c.CapacityBytes != 2*gi {
+		t.Fatalf("a volume without a limit only records the size: %+v", c)
+	}
+	if _, err := d.ControllerExpandVolume(ctx, &csi.ControllerExpandVolumeRequest{VolumeId: "nope", CapacityRange: &csi.CapacityRange{RequiredBytes: gi}}); status.Code(err) != codes.NotFound {
+		t.Fatalf("unknown volume: %v", err)
+	}
+	if _, err := d.ControllerExpandVolume(ctx, &csi.ControllerExpandVolumeRequest{VolumeId: "pvc-q"}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("no capacity range: %v", err)
+	}
+}
