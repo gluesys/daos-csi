@@ -67,6 +67,9 @@ type ContainerSpec struct {
 	VolumeID        string
 	Labels          map[string]string
 	CapacityBytes   int64
+	// RestoreFrom names a DaosContainerSnapshot in Namespace the operator copies
+	// into the new container before it is Ready (spec.restoreFrom).
+	RestoreFrom string
 }
 
 // ContainerStatus is what the driver reads back.
@@ -156,6 +159,9 @@ func (c *DynamicClient) CreateContainer(ctx context.Context, s ContainerSpec) er
 			p[k] = v
 		}
 		spec["properties"] = p
+	}
+	if s.RestoreFrom != "" {
+		spec["restoreFrom"] = map[string]any{"snapshotRef": s.RestoreFrom}
 	}
 	labels := map[string]any{LabelVolume: s.VolumeID, "app.kubernetes.io/managed-by": "daos-csi"}
 	for k, v := range s.Labels {

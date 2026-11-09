@@ -340,10 +340,6 @@ func TestSanity(t *testing.T) {
 	sanity.GinkgoTest(&cfg)
 	gomega.RegisterFailHandler(ginkgo.Fail)
 	suite, reporter := ginkgo.GinkgoConfiguration()
-	// A volume from a snapshot is read-only on purpose (DAOS 2.8 has no rollback and a
-	// writable copy is not implemented); sanity restores with SINGLE_NODE_WRITER.
-	// TestSnapshotsAndReadOnlyRestore covers the read-only restore instead.
-	suite.SkipStrings = append(suite.SkipStrings, "should create volume from an existing source snapshot")
 	ginkgo.RunSpecs(t, "CSI sanity", suite, reporter)
 }
 
@@ -607,9 +603,10 @@ func TestNodeStagesASnapshotReadOnly(t *testing.T) {
 }
 
 // CSI snapshots go through daos-operator: CreateSnapshot makes a DaosContainerSnapshot
-// and reports ready once the operator has taken it; a volume from a snapshot is that
-// snapshot, read-only (DAOS 2.8 has no rollback), and nothing is destroyed with it.
-func TestSnapshotsAndReadOnlyRestore(t *testing.T) {
+// and reports ready once the operator has taken it. A read-only volume from a snapshot
+// is that snapshot (DAOS 2.8 has no rollback) and nothing is destroyed with it; a
+// writable one is a new container the operator fills with a copy (restoreFrom).
+func TestSnapshotsAndRestores(t *testing.T) {
 	ctx := context.Background()
 	crs := newFakeCRs()
 	d := newTestDriver(t, crs, newFakeFuse(), newFakeMounts())
@@ -642,10 +639,34 @@ func TestSnapshotsAndReadOnlyRestore(t *testing.T) {
 	}
 
 	src := &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Snapshot{Snapshot: &csi.VolumeContentSource_SnapshotSource{SnapshotId: "snapshot-1"}}}
-	if _, err := d.CreateVolume(ctx, &csi.CreateVolumeRequest{Name: "pvc-restore", VolumeCapabilities: []*csi.VolumeCapability{rwx()},
-		VolumeContentSource: src}); status.Code(err) != codes.InvalidArgument {
-		t.Fatalf("a writable volume from a snapshot must be refused: %v", err)
+	// writable: a new container that daos-operator fills with a copy of the snapshot
+	w, err := d.CreateVolume(ctx, &csi.CreateVolumeRequest{Name: "pvc-copy", VolumeCapabilities: []*csi.VolumeCapability{rwx()},
+		Parameters: map[string]string{ParamPool: "kv"}, VolumeContentSource: src})
+	if err != nil {
+		t.Fatal(err)
 	}
+	if got := crs.containers[key("daos-csi", "pvc-copy")]; got.RestoreFrom != "snapshot-1" || got.PoolRef != "kv" {
+		t.Fatalf("a writable restore must create a DaosContainer with restoreFrom: %+v", got)
+	}
+	if w.GetVolume().GetContentSource().GetSnapshot().GetSnapshotId() != "snapshot-1" || w.GetVolume().GetVolumeContext()[ctxSnapEpoch] != "" ||
+		w.GetVolume().GetVolumeContext()[ctxContUUID] != "cont-uuid-pvc-copy" {
+		t.Fatalf("the copy is its own writable container: %v", w.GetVolume())
+	}
+	if _, err := d.CreateVolume(ctx, &csi.CreateVolumeRequest{Name: "pvc-copy2", VolumeCapabilities: []*csi.VolumeCapability{rwx()},
+		Parameters: map[string]string{ParamPool: "kv", ParamNamespace: "elsewhere"}, VolumeContentSource: src}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("a copy in another namespace than the snapshot must be refused: %v", err)
+	}
+	missing := &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Snapshot{Snapshot: &csi.VolumeContentSource_SnapshotSource{SnapshotId: "nope"}}}
+	if _, err := d.CreateVolume(ctx, &csi.CreateVolumeRequest{Name: "pvc-copy3", VolumeCapabilities: []*csi.VolumeCapability{rwx()},
+		Parameters: map[string]string{ParamPool: "kv"}, VolumeContentSource: missing}); status.Code(err) != codes.NotFound {
+		t.Fatalf("a missing snapshot is NotFound: %v", err)
+	}
+	crs.failReason = "RestoreFailed"
+	if _, err := d.CreateVolume(ctx, &csi.CreateVolumeRequest{Name: "pvc-copy4", VolumeCapabilities: []*csi.VolumeCapability{rwx()},
+		Parameters: map[string]string{ParamPool: "kv"}, VolumeContentSource: src}); status.Code(err) != codes.Internal {
+		t.Fatalf("a failed copy is reported: %v", err)
+	}
+	crs.failReason = ""
 	v, err := d.CreateVolume(ctx, &csi.CreateVolumeRequest{Name: "pvc-restore", VolumeCapabilities: []*csi.VolumeCapability{rox()}, VolumeContentSource: src})
 	if err != nil {
 		t.Fatal(err)

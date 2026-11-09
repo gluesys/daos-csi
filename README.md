@@ -53,13 +53,16 @@ NodeStageVolume 1.06s(dfuse over ofi+verbs) → Publish → 쓰기·읽기 → U
   daos-operator 가 찍어서 `status.ready`·`status.epoch` 를 채우면 `ReadyToUse` 로 보고한다. 아직이면 `ReadyToUse=false` 로
   돌려주고 csi-snapshotter 가 다시 묻는다. `DeleteSnapshot` → `destroy-approved` + CR 삭제(DAOS 스냅샷 제거).
   그 스냅샷에서 복원한 볼륨이 남아 있으면 `FailedPrecondition` 으로 거부한다(마운트 밑에서 epoch 를 지우지 않는다).
-- **복원(`dataSource: VolumeSnapshot`)은 읽기 전용만**: DAOS 2.8 은 롤백이 없고(`daos_cont_rollback` = -DER_NOSYS), 쓰기 가능한 복원은
-  컨테이너 전체 복사라 아직 없다. 복원 PVC 는 `ReadOnlyMany` 로 요청한다. 새 컨테이너를 만들지 않고 원본 컨테이너의 그 스냅샷을
-  `dfuse --snap-epoch` 로 마운트한다(볼륨 속성 `snapshotEpoch`). 쓰기 모드로 요청하면 `InvalidArgument`.
-  복원 볼륨을 지워도 원본 컨테이너는 그대로다.
+- **복원(`dataSource: VolumeSnapshot`)은 접근 모드로 갈린다.** DAOS 2.8 은 롤백이 없다(`daos_cont_rollback` = -DER_NOSYS).
+  - 읽기 전용(`ReadOnlyMany`/`ReadOnlyOnce` 만): 새 컨테이너를 만들지 않고 원본 컨테이너의 그 스냅샷을 `dfuse --snap-epoch` 로
+    마운트한다(볼륨 속성 `snapshotEpoch`, 복사 없음, 즉시). 복원 볼륨을 지워도 원본 컨테이너는 그대로다.
+  - 쓰기 가능(그 밖의 모드): StorageClass 의 풀에 새 DaosContainer 를 `spec.restoreFrom.snapshotRef` 와 함께 만들고,
+    daos-operator 가 스냅샷을 `dfuse --snap-epoch` 로 읽어 `daos fs copy` 로 채운 뒤에야 Ready 가 된다(전체 복사 — 데이터 크기만큼
+    시간과 공간이 든다). 복사가 끝날 때까지 `CreateVolume` 은 `Unavailable` 로 돌려주고 provisioner 가 다시 묻는다. 복사본은 독립된
+    컨테이너라 스냅샷을 지워도 남는다. 스냅샷과 같은 네임스페이스(드라이버 `--namespace` 또는 StorageClass `namespace`)에만 만들 수
+    있다. daos-operator 에 `restoreFrom` 이 있어야 한다.
 - 필요한 것: VolumeSnapshot CRD 와 snapshot-controller(kubernetes-csi/external-snapshotter, 클러스터에 한 번), controller 의
   `csi-snapshotter` 사이드카(`deploy/controller.yaml`), `deploy/volumesnapshotclass.yaml`(kustomization 밖 — CRD 가 있어야 적용된다).
-- csi-sanity 는 쓰기 모드 복원 1건("should create volume from an existing source snapshot")만 건너뛴다(의도된 제한).
 
 ## 알려진 제한 (Phase 2)
 - 노드 플러그인 재시작·업그레이드 중 그 노드의 DAOS PV I/O 가 끊긴다(FUSE). 상태 파일로 자동 재마운트한다.

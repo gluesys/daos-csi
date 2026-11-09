@@ -100,11 +100,30 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 			return nil, status.Errorf(codes.InvalidArgument, "unsupported access mode %s", c.GetAccessMode().GetMode())
 		}
 	}
+	// A volume from a snapshot: read-only access is the snapshot itself (no copy);
+	// any writable access mode makes a new container daos-operator fills with a
+	// copy of the snapshot (DaosContainer spec.restoreFrom).
+	restoreNS, restoreFrom := "", ""
 	if src := req.GetVolumeContentSource(); src != nil {
-		if snap := src.GetSnapshot(); snap != nil {
+		snap := src.GetSnapshot()
+		if snap == nil {
+			return nil, status.Error(codes.InvalidArgument, "only snapshots can be a volume source (no volume cloning)")
+		}
+		readOnly := true
+		for _, c := range req.GetVolumeCapabilities() {
+			readOnly = readOnly && readOnlyCapability(c)
+		}
+		if readOnly {
 			return d.volumeFromSnapshot(ctx, req, snap.GetSnapshotId())
 		}
-		return nil, status.Error(codes.InvalidArgument, "only snapshots can be a volume source (no volume cloning)")
+		restoreNS, restoreFrom = d.splitID(snap.GetSnapshotId())
+		st, err := d.cfg.Containers.GetSnapshot(ctx, restoreNS, restoreFrom)
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "get DaosContainerSnapshot %s: %v", snap.GetSnapshotId(), err)
+		}
+		if !st.Exists {
+			return nil, status.Errorf(codes.NotFound, "snapshot %s does not exist", snap.GetSnapshotId())
+		}
 	}
 	p := req.GetParameters()
 	poolName := p[ParamPool]
@@ -115,9 +134,12 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 	if ns == "" {
 		ns = d.cfg.Namespace
 	}
+	if restoreFrom != "" && restoreNS != ns {
+		return nil, status.Errorf(codes.InvalidArgument, "snapshot %s/%s is not in namespace %s, where this StorageClass creates containers; a copy can only be made in the snapshot's namespace", restoreNS, restoreFrom, ns)
+	}
 	spec := ContainerSpec{Namespace: ns, Name: name, PoolRef: poolName, Label: containerLabel(name), Type: "POSIX", VolumeID: name,
 		FileOclass: p[ParamOclass], DirOclass: p[ParamDirOclass], Checksum: p[ParamCsum],
-		CapacityBytes: req.GetCapacityRange().GetRequiredBytes()}
+		CapacityBytes: req.GetCapacityRange().GetRequiredBytes(), RestoreFrom: restoreFrom}
 	if !labelRe.MatchString(spec.Label) {
 		return nil, status.Errorf(codes.InvalidArgument, "%q is not a valid DAOS container label", spec.Label)
 	}
@@ -194,10 +216,11 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 		case <-time.After(createPoll):
 		}
 	}
-	klog.InfoS("volume ready", "volume", name, "pool", pool.Label, "container", st.UUID)
+	klog.InfoS("volume ready", "volume", name, "pool", pool.Label, "container", st.UUID, "restoredFrom", restoreFrom)
 	return &csi.CreateVolumeResponse{Volume: &csi.Volume{
 		VolumeId:      name,
 		CapacityBytes: req.GetCapacityRange().GetRequiredBytes(),
+		ContentSource: req.GetVolumeContentSource(),
 		VolumeContext: map[string]string{
 			ctxPool: pool.Label, ctxContainer: spec.Label, ctxPoolUUID: pool.UUID, ctxContUUID: st.UUID,
 			ctxNamespace: ns, ctxCRName: name, ParamDestroyOnDele: destroyOnDelete(p),
@@ -411,11 +434,11 @@ func (d *Driver) DeleteSnapshot(ctx context.Context, req *csi.DeleteSnapshotRequ
 	return &csi.DeleteSnapshotResponse{}, nil
 }
 
-// volumeFromSnapshot "restores" a snapshot as a read-only view of it. DAOS 2.8
-// cannot roll a container back, and a writable restore would be a full copy of
-// the container; until that exists, a volume from a snapshot is the snapshot
-// itself, mounted with dfuse --snap-epoch. Nothing is created in DAOS, and
-// DeleteVolume of it finds no DaosContainer to destroy.
+// volumeFromSnapshot "restores" a snapshot for readers only: the volume is the
+// snapshot itself, mounted with dfuse --snap-epoch (DAOS 2.8 cannot roll a
+// container back). Nothing is created or copied in DAOS, and DeleteVolume of it
+// finds no DaosContainer to destroy. Writable access modes take the copy path
+// in CreateVolume instead.
 func (d *Driver) volumeFromSnapshot(ctx context.Context, req *csi.CreateVolumeRequest, snapID string) (*csi.CreateVolumeResponse, error) {
 	ns, name := d.splitID(snapID)
 	st, err := d.cfg.Containers.GetSnapshot(ctx, ns, name)
@@ -424,11 +447,6 @@ func (d *Driver) volumeFromSnapshot(ctx context.Context, req *csi.CreateVolumeRe
 	}
 	if !st.Exists {
 		return nil, status.Errorf(codes.NotFound, "snapshot %s does not exist", snapID)
-	}
-	for _, c := range req.GetVolumeCapabilities() {
-		if !readOnlyCapability(c) {
-			return nil, status.Errorf(codes.InvalidArgument, "a volume from a snapshot is read-only: request ReadOnlyMany (DAOS 2.8 cannot roll a container back, and a writable copy is not implemented); got %s", c.GetAccessMode().GetMode())
-		}
 	}
 	if !st.Ready || st.Epoch == "" {
 		return nil, status.Errorf(codes.Unavailable, "snapshot %s is not ready yet (%s); retry", snapID, st.Reason)
