@@ -40,6 +40,19 @@ rules:
   - apiGroups: [daos.gluesys.com]
     resources: [daospools]
     verbs: [get, list, watch]
+  # CSI snapshots: the driver makes DaosContainerSnapshots, csi-snapshotter syncs the contents
+  - apiGroups: [daos.gluesys.com]
+    resources: [daoscontainersnapshots]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [snapshot.storage.k8s.io]
+    resources: [volumesnapshotclasses]
+    verbs: [get, list, watch]
+  - apiGroups: [snapshot.storage.k8s.io]
+    resources: [volumesnapshotcontents]
+    verbs: [get, list, watch, update, patch]
+  - apiGroups: [snapshot.storage.k8s.io]
+    resources: [volumesnapshotcontents/status]
+    verbs: [update, patch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

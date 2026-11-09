@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Gluesys Co., Ltd.
 #
-# Controller: csi-provisioner sidecar + daos-csi --mode controller. It only
-# talks to the Kubernetes API (DaosContainer CRs), so it needs no DAOS access.
+# Controller: csi-provisioner and csi-snapshotter sidecars + daos-csi --mode
+# controller. It only talks to the Kubernetes API (DaosContainer and
+# DaosContainerSnapshot CRs), so it needs no DAOS access. csi-snapshotter needs
+# the VolumeSnapshot CRDs and snapshot-controller (kubernetes-csi/external-snapshotter),
+# installed once per cluster; without them it only logs that they are missing.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -27,6 +30,19 @@ spec:
             - --extra-create-metadata          # passes PVC name/namespace as parameters (csi.storage.k8s.io/*)
             - --timeout=60s
             - --retry-interval-start=2s
+            - --v=2
+          env:
+            - name: NAMESPACE
+              valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+          volumeMounts:
+            - {name: socket, mountPath: /csi}
+        - name: csi-snapshotter
+          image: registry.k8s.io/sig-storage/csi-snapshotter:v8.2.0
+          args:
+            - --csi-address=/csi/csi.sock
+            - --leader-election
+            - --leader-election-namespace=$(NAMESPACE)
+            - --timeout=60s
             - --v=2
           env:
             - name: NAMESPACE

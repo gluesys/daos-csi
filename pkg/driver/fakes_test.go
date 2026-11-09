@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 )
 
 // fakeCRs plays the operator: containers become Ready on the next Get.
@@ -32,11 +33,18 @@ type fakeCRs struct {
 	destroyed  map[string]bool
 	autoReady  bool
 	failReason string
+	snapshots  map[string]*SnapshotStatus
+	// snapVolumes are the PV names VolumesOfSnapshot reports
+	snapVolumes []string
+	// autoSnap makes a snapshot taken on the first Get (the operator answering at once)
+	autoSnap bool
+	snapSeq  int
 }
 
 func newFakeCRs() *fakeCRs {
 	return &fakeCRs{pools: map[string]*PoolStatus{"kv": {Exists: true, UUID: "pool-uuid-1", Label: "kv", SystemRef: "daos", FreeBytes: 100 << 30}},
-		containers: map[string]ContainerSpec{}, ready: map[string]bool{}, destroyed: map[string]bool{}, autoReady: true}
+		containers: map[string]ContainerSpec{}, ready: map[string]bool{}, destroyed: map[string]bool{}, autoReady: true,
+		snapshots: map[string]*SnapshotStatus{}}
 }
 
 func key(ns, name string) string { return ns + "/" + name }
@@ -65,7 +73,56 @@ func (f *fakeCRs) GetContainer(_ context.Context, ns, name string) (*ContainerSt
 	if !f.ready[key(ns, name)] {
 		return &ContainerStatus{Exists: true, Reason: "CreateInProgress", Message: "daos cont create is running", CapacityBytes: f.containers[key(ns, name)].CapacityBytes}, nil
 	}
-	return &ContainerStatus{Exists: true, Ready: true, UUID: "cont-uuid-" + name, PoolUUID: "pool-uuid-1", Reason: "Ready", CapacityBytes: f.containers[key(ns, name)].CapacityBytes}, nil
+	s := f.containers[key(ns, name)]
+	return &ContainerStatus{Exists: true, Ready: true, UUID: "cont-uuid-" + name, PoolUUID: "pool-uuid-1", Reason: "Ready", CapacityBytes: s.CapacityBytes,
+		PoolRef: s.PoolRef, Label: s.Label}, nil
+}
+
+// CreateSnapshot records the CR; the operator side (taking it) is simulated by
+// takeSnapshot.
+func (f *fakeCRs) CreateSnapshot(_ context.Context, ns, name, containerRef string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.snapshots[key(ns, name)]; !ok {
+		f.snapshots[key(ns, name)] = &SnapshotStatus{Exists: true, ContainerRef: containerRef, Reason: "Creating", CreationTime: time.Unix(1700000000, 0)}
+	}
+	return nil
+}
+
+func (f *fakeCRs) takeSnapshot(ns, name, epoch string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s := f.snapshots[key(ns, name)]
+	s.Ready, s.Epoch, s.Reason = true, epoch, "Ready"
+	s.ContainerUUID, s.PoolUUID = "cont-uuid-"+s.ContainerRef, "pool-uuid-1"
+}
+
+func (f *fakeCRs) GetSnapshot(_ context.Context, ns, name string) (*SnapshotStatus, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if s, ok := f.snapshots[key(ns, name)]; ok {
+		if f.autoSnap && !s.Ready {
+			f.snapSeq++
+			s.Ready, s.Epoch, s.Reason = true, fmt.Sprint(1000+f.snapSeq), "Ready"
+			s.ContainerUUID, s.PoolUUID = "cont-uuid-"+s.ContainerRef, "pool-uuid-1"
+		}
+		c := *s
+		return &c, nil
+	}
+	return &SnapshotStatus{}, nil
+}
+
+func (f *fakeCRs) DeleteSnapshot(_ context.Context, ns, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.snapshots, key(ns, name))
+	return nil
+}
+
+func (f *fakeCRs) VolumesOfSnapshot(_ context.Context, _, _, _ string) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.snapVolumes, nil
 }
 
 func (f *fakeCRs) DeleteContainer(_ context.Context, ns, name string, destroy bool) error {
