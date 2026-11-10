@@ -52,10 +52,6 @@ Copyright 2026 Gluesys Co., Ltd.
 in its first five lines, with your own copyright line instead if the file is
 substantially yours.
 
-**Files under `gpudirect/patches/` must NOT carry that header.** They are diffs
-against DAOS, UCX, Mercury and libfabric, so the context they quote stays under
-those projects' licenses. CI fails if our header appears there. See `NOTICE`.
-
 ## What CI cannot check, and what we ask instead
 
 Most of `tests/` needs a live DAOS cluster — a pool, a container, a running
