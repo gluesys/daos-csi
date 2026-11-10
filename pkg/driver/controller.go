@@ -21,6 +21,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
@@ -393,7 +394,10 @@ func (d *Driver) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshotRequ
 		return nil, status.Errorf(codes.Internal, "get DaosContainerSnapshot %s/%s: %v", ns, name, err)
 	} else if st.Exists && st.ContainerRef != cont {
 		return nil, status.Errorf(codes.AlreadyExists, "snapshot %s exists for another volume (%s)", name, st.ContainerRef)
-	} else if st.Exists && st.ContainerUUID != "" && c.UUID != "" && st.ContainerUUID != c.UUID {
+	} else if st.Exists && st.ContainerUUID != "" && c.UUID == "" {
+		// the source is being (re-)created: which container the snapshot is of cannot be told yet
+		return nil, status.Errorf(codes.Unavailable, "volume %s has no container uuid yet (DaosContainer %s/%s not ready); retry", src, ns, cont)
+	} else if st.Exists && st.ContainerUUID != "" && st.ContainerUUID != c.UUID {
 		return nil, status.Errorf(codes.AlreadyExists, "snapshot %s was taken of an earlier container %s (uuid %s); volume %s is now uuid %s", name, cont, st.ContainerUUID, src, c.UUID)
 	}
 	if err := d.cfg.Containers.CreateSnapshot(ctx, ns, name, cont); err != nil {
@@ -466,7 +470,9 @@ func (d *Driver) DeleteSnapshot(ctx context.Context, req *csi.DeleteSnapshotRequ
 	if len(used) > 0 {
 		return nil, status.Errorf(codes.FailedPrecondition, "snapshot %s is still used by volumes %v restored from it; delete them first (a volume recorded on the snapshot whose PV never came to be is released by removing its %s<volume> annotation)", id, used, volumeRefPrefix)
 	}
-	if err := d.cfg.Containers.DeleteSnapshot(ctx, ns, name); err != nil {
+	if err := d.cfg.Containers.DeleteSnapshot(ctx, ns, name); errors.Is(err, ErrSnapshotInUse) {
+		return nil, status.Errorf(codes.FailedPrecondition, "snapshot %s: a volume was restored from it meanwhile; delete it first", id)
+	} else if err != nil {
 		return nil, status.Errorf(codes.Internal, "delete DaosContainerSnapshot %s/%s: %v", ns, name, err)
 	}
 	klog.InfoS("snapshot deleted", "snapshot", id)
@@ -509,7 +515,9 @@ func (d *Driver) volumeFromSnapshot(ctx context.Context, req *csi.CreateVolumeRe
 	}
 	// recorded before the volume is handed out, so the snapshot is not deleted
 	// between this answer and the PV being saved
-	if err := d.cfg.Containers.RefSnapshotVolume(ctx, ns, name, req.GetName(), true); err != nil {
+	if err := d.cfg.Containers.RefSnapshotVolume(ctx, ns, name, req.GetName(), true); errors.Is(err, ErrSnapshotDeleting) {
+		return nil, status.Errorf(codes.NotFound, "snapshot %s is being deleted", snapID)
+	} else if err != nil {
 		return nil, status.Errorf(codes.Internal, "record volume %s on snapshot %s: %v", req.GetName(), snapID, err)
 	}
 	klog.InfoS("volume from snapshot", "volume", req.GetName(), "snapshot", snapID, "epoch", st.Epoch)

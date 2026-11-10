@@ -131,6 +131,11 @@ func (f *fakeCRs) GetSnapshot(_ context.Context, ns, name string) (*SnapshotStat
 func (f *fakeCRs) DeleteSnapshot(_ context.Context, ns, name string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	for _, k := range f.snapRefs {
+		if k == key(ns, name) {
+			return ErrSnapshotInUse
+		}
+	}
 	delete(f.snapshots, key(ns, name))
 	return nil
 }
