@@ -42,6 +42,9 @@ type fakeCRs struct {
 	snapSeq  int
 	// snapRefs: read-only volume -> snapshot key (RefSnapshotVolume)
 	snapRefs map[string]string
+	// limitReason, when set, is the SpaceLimit condition the operator reports
+	// and holds the limit unapplied ("" = applied at once)
+	limitReason string
 }
 
 func newFakeCRs() *fakeCRs {
@@ -77,8 +80,12 @@ func (f *fakeCRs) GetContainer(_ context.Context, ns, name string) (*ContainerSt
 		return &ContainerStatus{Exists: true, Reason: "CreateInProgress", Message: "daos cont create is running", CapacityBytes: f.containers[key(ns, name)].CapacityBytes}, nil
 	}
 	s := f.containers[key(ns, name)]
+	applied := s.SpaceLimitBytes
+	if f.limitReason != "" {
+		applied = -1
+	}
 	return &ContainerStatus{Exists: true, Ready: true, UUID: "cont-uuid-" + name, PoolUUID: "pool-uuid-1", Reason: "Ready", CapacityBytes: s.CapacityBytes,
-		PoolRef: s.PoolRef, Label: s.Label}, nil
+		PoolRef: s.PoolRef, Label: s.Label, SpaceLimitBytes: s.SpaceLimitBytes, AppliedSpaceLimit: applied, SpaceLimitReason: f.limitReason, SpaceLimitMessage: "simulated"}, nil
 }
 
 // CreateSnapshot records the CR; the operator side (taking it) is simulated by
@@ -137,6 +144,21 @@ func (f *fakeCRs) VolumesOfSnapshot(_ context.Context, _, _, _ string) ([]string
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.snapVolumes, nil
+}
+
+func (f *fakeCRs) ExpandContainer(_ context.Context, ns, name string, bytes int64) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s, ok := f.containers[key(ns, name)]
+	if !ok {
+		return false, nil
+	}
+	s.CapacityBytes = max(s.CapacityBytes, bytes)
+	if s.SpaceLimitBytes > 0 {
+		s.SpaceLimitBytes = max(s.SpaceLimitBytes, bytes)
+	}
+	f.containers[key(ns, name)] = s
+	return true, nil
 }
 
 func (f *fakeCRs) RefSnapshotVolume(_ context.Context, ns, name, vol string, add bool) error {

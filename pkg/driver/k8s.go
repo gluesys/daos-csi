@@ -29,6 +29,7 @@ import (
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -73,6 +74,9 @@ type ContainerSpec struct {
 	VolumeID        string
 	Labels          map[string]string
 	CapacityBytes   int64
+	// SpaceLimitBytes, when > 0, becomes spec.spaceLimit (container quota,
+	// enforced by the extended edition of DAOS only).
+	SpaceLimitBytes int64
 	// RestoreFrom names a DaosContainerSnapshot in Namespace the operator copies
 	// into the new container before it is Ready (spec.restoreFrom).
 	RestoreFrom string
@@ -90,6 +94,12 @@ type ContainerStatus struct {
 	CapacityBytes int64
 	// PoolRef and Label locate the container for a volume restored from a snapshot.
 	PoolRef, Label string
+	// SpaceLimitBytes is spec.spaceLimit (0 = none); AppliedSpaceLimit is what
+	// daos-operator last set in DAOS (status.appliedSpaceLimit, -1 = never).
+	SpaceLimitBytes, AppliedSpaceLimit int64
+	// SpaceLimitReason is the reason of condition SpaceLimit (Applied,
+	// ApplyFailed, Unsupported), "" when absent or older than the spec.
+	SpaceLimitReason, SpaceLimitMessage string
 }
 
 // SnapshotStatus is the subset of a DaosContainerSnapshot the driver needs.
@@ -136,6 +146,10 @@ type ContainerClient interface {
 	DeleteSnapshot(ctx context.Context, ns, name string) error
 	// VolumesOfSnapshot lists the PVs of this driver mounting that snapshot.
 	VolumesOfSnapshot(ctx context.Context, driver, containerUUID, epoch string) ([]string, error)
+	// ExpandContainer records the new size on the DaosContainer (and its
+	// spec.spaceLimit, if it has one); false when there is no such container.
+	ExpandContainer(ctx context.Context, ns, name string, bytes int64) (bool, error)
+
 	// RefSnapshotVolume records (add) or drops the read-only volume vol on the
 	// snapshot, so the snapshot knows it is in use before the PV exists. Adding
 	// fails with ErrSnapshotDeleting once the snapshot is being deleted.
@@ -197,6 +211,9 @@ func (c *DynamicClient) CreateContainer(ctx context.Context, s ContainerSpec) er
 		}
 		spec["properties"] = p
 	}
+	if s.SpaceLimitBytes > 0 {
+		spec["spaceLimit"] = strconv.FormatInt(s.SpaceLimitBytes, 10)
+	}
 	if s.RestoreFrom != "" {
 		spec["restoreFrom"] = map[string]any{"snapshotRef": s.RestoreFrom}
 	}
@@ -237,12 +254,28 @@ func (c *DynamicClient) GetContainer(ctx context.Context, ns, name string) (*Con
 	if v := u.GetAnnotations()[AnnotationCapacity]; v != "" {
 		st.CapacityBytes, _ = strconv.ParseInt(v, 10, 64)
 	}
+	st.SpaceLimitBytes = nestedQuantity(u.Object, "spec", "spaceLimit")
+	st.AppliedSpaceLimit = -1
+	if v, ok, _ := unstructured.NestedFieldNoCopy(u.Object, "status", "appliedSpaceLimit"); ok {
+		switch n := v.(type) {
+		case int64:
+			st.AppliedSpaceLimit = n
+		case float64:
+			st.AppliedSpaceLimit = int64(n)
+		}
+	}
 	conds, _, _ := unstructured.NestedSlice(u.Object, "status", "conditions")
 	for _, c := range conds {
 		m, ok := c.(map[string]any)
 		if ok && m["type"] == "Ready" {
 			st.Message, _ = m["message"].(string)
 			st.Reason, _ = m["reason"].(string)
+		}
+		if ok && m["type"] == "SpaceLimit" {
+			if g, _ := m["observedGeneration"].(int64); g >= u.GetGeneration() {
+				st.SpaceLimitReason, _ = m["reason"].(string)
+				st.SpaceLimitMessage, _ = m["message"].(string)
+			}
 		}
 	}
 	return st, nil
@@ -275,6 +308,65 @@ func (c *DynamicClient) DeleteContainer(ctx context.Context, ns, name string, de
 		return nil
 	}
 	return err
+}
+
+// ExpandContainer only ever grows: a late retry of an earlier, smaller request
+// leaves a larger size (and limit) as it is. Read, compare and write happen in
+// one conflict-retried step.
+func (c *DynamicClient) ExpandContainer(ctx context.Context, ns, name string, bytes int64) (bool, error) {
+	res := c.Dyn.Resource(gvrContainer).Namespace(ns)
+	found := true
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		u, err := res.Get(ctx, name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			found = false
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		changed := false
+		ann := u.GetAnnotations()
+		if ann == nil {
+			ann = map[string]string{}
+		}
+		if cur, _ := strconv.ParseInt(ann[AnnotationCapacity], 10, 64); bytes > cur {
+			ann[AnnotationCapacity] = strconv.FormatInt(bytes, 10)
+			u.SetAnnotations(ann)
+			changed = true
+		}
+		if _, has, _ := unstructured.NestedFieldNoCopy(u.Object, "spec", "spaceLimit"); has && bytes > nestedQuantity(u.Object, "spec", "spaceLimit") {
+			if err := unstructured.SetNestedField(u.Object, strconv.FormatInt(bytes, 10), "spec", "spaceLimit"); err != nil {
+				return err
+			}
+			changed = true
+		}
+		if !changed {
+			return nil
+		}
+		_, err = res.Update(ctx, u, metav1.UpdateOptions{})
+		return err
+	})
+	return found, err
+}
+
+// nestedQuantity reads a resource.Quantity field (int or string) as bytes; 0 when absent.
+func nestedQuantity(obj map[string]any, fields ...string) int64 {
+	v, ok, _ := unstructured.NestedFieldNoCopy(obj, fields...)
+	if !ok {
+		return 0
+	}
+	switch n := v.(type) {
+	case int64:
+		return n
+	case float64:
+		return int64(n)
+	case string:
+		if q, err := resource.ParseQuantity(n); err == nil {
+			return q.Value()
+		}
+	}
+	return 0
 }
 
 func (c *DynamicClient) GetPool(ctx context.Context, name string) (*PoolStatus, error) {

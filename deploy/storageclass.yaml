@@ -10,7 +10,7 @@ metadata:
 provisioner: daos.csi.gluesys.com
 reclaimPolicy: Delete            # Delete = destroy the DAOS container (destroyOnDelete=true)
 volumeBindingMode: Immediate
-allowVolumeExpansion: false      # DAOS 2.8: capacity is a pool property
+allowVolumeExpansion: true       # moves spec.spaceLimit; upstream DAOS has no container quota, so there it only records the size
 parameters:
   pool: kv                       # DaosPool name (required)
   oclass: RP_2GX                 # file object class (lmcache-daos measured default); needs >= 2 server nodes
@@ -20,3 +20,4 @@ parameters:
   # rdFac: "1"
   # namespace: daos-system       # where DaosContainer CRs go (default: controller --namespace)
   # destroyOnDelete: "false"     # keep the DAOS container when the PV is deleted
+  # spaceLimit: "false"          # do not cap the container at the PVC size (default caps it; extended edition of DAOS only)

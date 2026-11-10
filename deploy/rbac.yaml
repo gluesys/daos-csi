@@ -22,6 +22,9 @@ rules:
   - apiGroups: [""]
     resources: [persistentvolumeclaims]
     verbs: [get, list, watch, update]
+  - apiGroups: [""]
+    resources: [persistentvolumeclaims/status]
+    verbs: [patch]                   # csi-resizer
   - apiGroups: [storage.k8s.io]
     resources: [storageclasses, csinodes]
     verbs: [get, list, watch]
