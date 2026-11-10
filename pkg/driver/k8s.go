@@ -19,15 +19,21 @@ package driver
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/util/retry"
 )
 
 // The driver reads and writes the operator's CRDs as unstructured objects so
@@ -87,6 +93,12 @@ type ContainerStatus struct {
 	CapacityBytes int64
 	// PoolRef and Label locate the container for a volume restored from a snapshot.
 	PoolRef, Label string
+	// SpaceLimitBytes is spec.spaceLimit (0 = none); AppliedSpaceLimit is what
+	// daos-operator last set in DAOS (status.appliedSpaceLimit, -1 = never).
+	SpaceLimitBytes, AppliedSpaceLimit int64
+	// SpaceLimitReason is the reason of condition SpaceLimit (Applied,
+	// ApplyFailed, Unsupported), "" when absent or older than the spec.
+	SpaceLimitReason, SpaceLimitMessage string
 }
 
 // SnapshotStatus is the subset of a DaosContainerSnapshot the driver needs.
@@ -101,6 +113,8 @@ type SnapshotStatus struct {
 	CreationTime time.Time
 	Reason       string
 	Message      string
+	// Volumes are the read-only volumes recorded on it (RefSnapshotVolume).
+	Volumes []string
 }
 
 // LabelSnapshot marks DaosContainerSnapshots created by this driver (value = snapshot id).
@@ -131,6 +145,26 @@ type ContainerClient interface {
 	// ExpandContainer records the new size on the DaosContainer (and its
 	// spec.spaceLimit, if it has one); false when there is no such container.
 	ExpandContainer(ctx context.Context, ns, name string, bytes int64) (bool, error)
+
+	// RefSnapshotVolume records (add) or drops the read-only volume vol on the
+	// snapshot, so the snapshot knows it is in use before the PV exists.
+	RefSnapshotVolume(ctx context.Context, ns, name, vol string, add bool) error
+	// SnapshotOfVolume finds the snapshot read-only volume vol was made from.
+	SnapshotOfVolume(ctx context.Context, vol string) (ns, name string, err error)
+}
+
+// volumeRefPrefix + volume name is the annotation that records a read-only
+// volume on its snapshot (see RefSnapshotVolume).
+const volumeRefPrefix = "csi.daos.gluesys.com/volume."
+
+// volumeRefKey is that annotation for vol; names too long for an annotation
+// key are hashed.
+func volumeRefKey(vol string) string {
+	if len(vol) <= 63-len("volume.") {
+		return volumeRefPrefix + vol
+	}
+	h := sha256.Sum256([]byte(vol))
+	return volumeRefPrefix + "h-" + hex.EncodeToString(h[:16])
 }
 
 // DynamicClient is the real ContainerClient.
@@ -209,12 +243,28 @@ func (c *DynamicClient) GetContainer(ctx context.Context, ns, name string) (*Con
 	if v := u.GetAnnotations()[AnnotationCapacity]; v != "" {
 		st.CapacityBytes, _ = strconv.ParseInt(v, 10, 64)
 	}
+	st.SpaceLimitBytes = nestedQuantity(u.Object, "spec", "spaceLimit")
+	st.AppliedSpaceLimit = -1
+	if v, ok, _ := unstructured.NestedFieldNoCopy(u.Object, "status", "appliedSpaceLimit"); ok {
+		switch n := v.(type) {
+		case int64:
+			st.AppliedSpaceLimit = n
+		case float64:
+			st.AppliedSpaceLimit = int64(n)
+		}
+	}
 	conds, _, _ := unstructured.NestedSlice(u.Object, "status", "conditions")
 	for _, c := range conds {
 		m, ok := c.(map[string]any)
 		if ok && m["type"] == "Ready" {
 			st.Message, _ = m["message"].(string)
 			st.Reason, _ = m["reason"].(string)
+		}
+		if ok && m["type"] == "SpaceLimit" {
+			if g, _ := m["observedGeneration"].(int64); g >= u.GetGeneration() {
+				st.SpaceLimitReason, _ = m["reason"].(string)
+				st.SpaceLimitMessage, _ = m["message"].(string)
+			}
 		}
 	}
 	return st, nil
@@ -249,30 +299,63 @@ func (c *DynamicClient) DeleteContainer(ctx context.Context, ns, name string, de
 	return err
 }
 
+// ExpandContainer only ever grows: a late retry of an earlier, smaller request
+// leaves a larger size (and limit) as it is. Read, compare and write happen in
+// one conflict-retried step.
 func (c *DynamicClient) ExpandContainer(ctx context.Context, ns, name string, bytes int64) (bool, error) {
 	res := c.Dyn.Resource(gvrContainer).Namespace(ns)
-	u, err := res.Get(ctx, name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return false, nil
+	found := true
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		u, err := res.Get(ctx, name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			found = false
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		changed := false
+		ann := u.GetAnnotations()
+		if ann == nil {
+			ann = map[string]string{}
+		}
+		if cur, _ := strconv.ParseInt(ann[AnnotationCapacity], 10, 64); bytes > cur {
+			ann[AnnotationCapacity] = strconv.FormatInt(bytes, 10)
+			u.SetAnnotations(ann)
+			changed = true
+		}
+		if _, has, _ := unstructured.NestedFieldNoCopy(u.Object, "spec", "spaceLimit"); has && bytes > nestedQuantity(u.Object, "spec", "spaceLimit") {
+			if err := unstructured.SetNestedField(u.Object, strconv.FormatInt(bytes, 10), "spec", "spaceLimit"); err != nil {
+				return err
+			}
+			changed = true
+		}
+		if !changed {
+			return nil
+		}
+		_, err = res.Update(ctx, u, metav1.UpdateOptions{})
+		return err
+	})
+	return found, err
+}
+
+// nestedQuantity reads a resource.Quantity field (int or string) as bytes; 0 when absent.
+func nestedQuantity(obj map[string]any, fields ...string) int64 {
+	v, ok, _ := unstructured.NestedFieldNoCopy(obj, fields...)
+	if !ok {
+		return 0
 	}
-	if err != nil {
-		return false, err
-	}
-	ann := u.GetAnnotations()
-	if ann == nil {
-		ann = map[string]string{}
-	}
-	ann[AnnotationCapacity] = strconv.FormatInt(bytes, 10)
-	u.SetAnnotations(ann)
-	if _, has, _ := unstructured.NestedFieldNoCopy(u.Object, "spec", "spaceLimit"); has {
-		if err := unstructured.SetNestedField(u.Object, strconv.FormatInt(bytes, 10), "spec", "spaceLimit"); err != nil {
-			return false, err
+	switch n := v.(type) {
+	case int64:
+		return n
+	case float64:
+		return int64(n)
+	case string:
+		if q, err := resource.ParseQuantity(n); err == nil {
+			return q.Value()
 		}
 	}
-	if _, err := res.Update(ctx, u, metav1.UpdateOptions{}); err != nil {
-		return false, err
-	}
-	return true, nil
+	return 0
 }
 
 func (c *DynamicClient) GetPool(ctx context.Context, name string) (*PoolStatus, error) {
@@ -322,6 +405,12 @@ func (c *DynamicClient) GetSnapshot(ctx context.Context, ns, name string) (*Snap
 	st.Epoch, _, _ = unstructured.NestedString(u.Object, "status", "epoch")
 	st.ContainerUUID, _, _ = unstructured.NestedString(u.Object, "status", "containerUUID")
 	st.PoolUUID, _, _ = unstructured.NestedString(u.Object, "status", "poolUUID")
+	for k, v := range u.GetAnnotations() {
+		if strings.HasPrefix(k, volumeRefPrefix) {
+			st.Volumes = append(st.Volumes, v)
+		}
+	}
+	sort.Strings(st.Volumes)
 	if v, _, _ := unstructured.NestedString(u.Object, "status", "creationTime"); v != "" {
 		if t, err := time.Parse(time.RFC3339, v); err == nil {
 			st.CreationTime = t
@@ -377,6 +466,53 @@ func (c *DynamicClient) VolumesOfSnapshot(ctx context.Context, driver, container
 		}
 	}
 	return out, nil
+}
+
+func (c *DynamicClient) RefSnapshotVolume(ctx context.Context, ns, name, vol string, add bool) error {
+	res := c.Dyn.Resource(gvrSnapshot).Namespace(ns)
+	k := volumeRefKey(vol)
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		u, err := res.Get(ctx, name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) && !add {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		ann := u.GetAnnotations()
+		if _, has := ann[k]; has == add {
+			return nil
+		}
+		if add {
+			if ann == nil {
+				ann = map[string]string{}
+			}
+			ann[k] = vol
+		} else {
+			delete(ann, k)
+		}
+		u.SetAnnotations(ann)
+		_, err = res.Update(ctx, u, metav1.UpdateOptions{})
+		return err
+	})
+}
+
+func (c *DynamicClient) SnapshotOfVolume(ctx context.Context, vol string) (string, string, error) {
+	l, err := c.Dyn.Resource(gvrSnapshot).List(ctx, metav1.ListOptions{}) // also snapshots not made through CSI (pre-provisioned contents)
+	if apierrors.IsForbidden(err) || apierrors.IsNotFound(err) {
+		// snapshots not enabled (no RBAC for them, or no CRD): no volume can be from one
+		return "", "", nil
+	}
+	if err != nil {
+		return "", "", err
+	}
+	k := volumeRefKey(vol)
+	for _, u := range l.Items {
+		if _, ok := u.GetAnnotations()[k]; ok {
+			return u.GetNamespace(), u.GetName(), nil
+		}
+	}
+	return "", "", nil
 }
 
 // String is for logs.

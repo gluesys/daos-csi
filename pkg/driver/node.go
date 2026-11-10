@@ -57,9 +57,15 @@ type volumeState struct {
 	StagingTarget string `json:"stagingTarget,omitempty"`
 }
 
-func (d *Driver) stagePath(id string) string { return filepath.Join(d.cfg.StagingDir, "mounts", id) }
+// pathID keeps a volume id one path element: ids of volumes outside the
+// driver's namespace are "ns/name" (neither part can contain '~').
+func pathID(id string) string { return strings.ReplaceAll(id, "/", "~") }
+
+func (d *Driver) stagePath(id string) string {
+	return filepath.Join(d.cfg.StagingDir, "mounts", pathID(id))
+}
 func (d *Driver) statePath(id string) string {
-	return filepath.Join(d.cfg.StagingDir, "state", id+".json")
+	return filepath.Join(d.cfg.StagingDir, "state", pathID(id)+".json")
 }
 
 func (d *Driver) saveState(s volumeState) error {
