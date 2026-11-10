@@ -21,8 +21,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -30,6 +32,7 @@ import (
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 	"k8s.io/klog/v2"
 )
@@ -47,12 +50,15 @@ const (
 	ParamDestroyOnDele = "destroyOnDelete" // "true" (default): PV delete destroys the DAOS container
 
 	// volume context keys handed to the node plugin
-	ctxPool          = "pool"
-	ctxContainer     = "container"
-	ctxPoolUUID      = "poolUUID"
-	ctxContUUID      = "containerUUID"
-	ctxNamespace     = "namespace"
-	ctxCRName        = "crName"
+	ctxPool      = "pool"
+	ctxContainer = "container"
+	ctxPoolUUID  = "poolUUID"
+	ctxContUUID  = "containerUUID"
+	ctxNamespace = "namespace"
+	ctxCRName    = "crName"
+	// ctxSnapEpoch makes a (static) volume a read-only view of that snapshot of the
+	// container; daos-operator sets it on the PVs it creates for a DaosContainerSnapshot
+	ctxSnapEpoch     = "snapshotEpoch"
 	createWaitBudget = 20 * time.Second
 	createPoll       = 2 * time.Second
 )
@@ -63,6 +69,7 @@ func (d *Driver) ControllerGetCapabilities(context.Context, *csi.ControllerGetCa
 	caps := []csi.ControllerServiceCapability_RPC_Type{
 		csi.ControllerServiceCapability_RPC_CREATE_DELETE_VOLUME,
 		csi.ControllerServiceCapability_RPC_GET_CAPACITY,
+		csi.ControllerServiceCapability_RPC_CREATE_DELETE_SNAPSHOT,
 	}
 	out := make([]*csi.ControllerServiceCapability, 0, len(caps))
 	for _, c := range caps {
@@ -95,6 +102,31 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 			return nil, status.Errorf(codes.InvalidArgument, "unsupported access mode %s", c.GetAccessMode().GetMode())
 		}
 	}
+	// A volume from a snapshot: read-only access is the snapshot itself (no copy);
+	// any writable access mode makes a new container daos-operator fills with a
+	// copy of the snapshot (DaosContainer spec.restoreFrom).
+	restoreNS, restoreFrom := "", ""
+	if src := req.GetVolumeContentSource(); src != nil {
+		snap := src.GetSnapshot()
+		if snap == nil {
+			return nil, status.Error(codes.InvalidArgument, "only snapshots can be a volume source (no volume cloning)")
+		}
+		readOnly := true
+		for _, c := range req.GetVolumeCapabilities() {
+			readOnly = readOnly && readOnlyCapability(c)
+		}
+		if readOnly {
+			return d.volumeFromSnapshot(ctx, req, snap.GetSnapshotId())
+		}
+		restoreNS, restoreFrom = d.splitID(snap.GetSnapshotId())
+		st, err := d.cfg.Containers.GetSnapshot(ctx, restoreNS, restoreFrom)
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "get DaosContainerSnapshot %s: %v", snap.GetSnapshotId(), err)
+		}
+		if !st.Exists {
+			return nil, status.Errorf(codes.NotFound, "snapshot %s does not exist", snap.GetSnapshotId())
+		}
+	}
 	p := req.GetParameters()
 	poolName := p[ParamPool]
 	if poolName == "" {
@@ -104,9 +136,12 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 	if ns == "" {
 		ns = d.cfg.Namespace
 	}
+	if restoreFrom != "" && restoreNS != ns {
+		return nil, status.Errorf(codes.InvalidArgument, "snapshot %s/%s is not in namespace %s, where this StorageClass creates containers; a copy can only be made in the snapshot's namespace", restoreNS, restoreFrom, ns)
+	}
 	spec := ContainerSpec{Namespace: ns, Name: name, PoolRef: poolName, Label: containerLabel(name), Type: "POSIX", VolumeID: name,
 		FileOclass: p[ParamOclass], DirOclass: p[ParamDirOclass], Checksum: p[ParamCsum],
-		CapacityBytes: req.GetCapacityRange().GetRequiredBytes()}
+		CapacityBytes: req.GetCapacityRange().GetRequiredBytes(), RestoreFrom: restoreFrom}
 	if !labelRe.MatchString(spec.Label) {
 		return nil, status.Errorf(codes.InvalidArgument, "%q is not a valid DAOS container label", spec.Label)
 	}
@@ -183,10 +218,17 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 		case <-time.After(createPoll):
 		}
 	}
-	klog.InfoS("volume ready", "volume", name, "pool", pool.Label, "container", st.UUID)
+	klog.InfoS("volume ready", "volume", name, "pool", pool.Label, "container", st.UUID, "restoredFrom", restoreFrom)
+	// the id carries the namespace when it is not the driver's: CreateSnapshot and
+	// DeleteVolume get only the id
+	id := name
+	if ns != d.cfg.Namespace {
+		id = ns + "/" + name
+	}
 	return &csi.CreateVolumeResponse{Volume: &csi.Volume{
-		VolumeId:      name,
+		VolumeId:      id,
 		CapacityBytes: req.GetCapacityRange().GetRequiredBytes(),
+		ContentSource: req.GetVolumeContentSource(),
 		VolumeContext: map[string]string{
 			ctxPool: pool.Label, ctxContainer: spec.Label, ctxPoolUUID: pool.UUID, ctxContUUID: st.UUID,
 			ctxNamespace: ns, ctxCRName: name, ParamDestroyOnDele: destroyOnDelete(p),
@@ -232,6 +274,14 @@ func (d *Driver) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest)
 	if err := d.cfg.Containers.DeleteContainer(ctx, ns, name, destroy); err != nil {
 		return nil, status.Errorf(codes.Internal, "delete DaosContainer %s/%s: %v", ns, name, err)
 	}
+	// a read-only volume from a snapshot: release the snapshot
+	if sns, sname, err := d.cfg.Containers.SnapshotOfVolume(ctx, id); err != nil {
+		return nil, status.Errorf(codes.Internal, "find the snapshot of volume %s: %v", id, err)
+	} else if sname != "" {
+		if err := d.cfg.Containers.RefSnapshotVolume(ctx, sns, sname, id, false); err != nil {
+			return nil, status.Errorf(codes.Internal, "release snapshot %s/%s: %v", sns, sname, err)
+		}
+	}
 	klog.InfoS("volume deleted", "volume", id, "destroy", destroy)
 	return &csi.DeleteVolumeResponse{}, nil
 }
@@ -243,7 +293,7 @@ func (d *Driver) ValidateVolumeCapabilities(ctx context.Context, req *csi.Valida
 	if len(req.GetVolumeCapabilities()) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "volume capabilities are required")
 	}
-	ns, name := d.cfg.Namespace, req.GetVolumeId()
+	ns, name := d.splitID(req.GetVolumeId())
 	if v := req.GetVolumeContext()[ctxNamespace]; v != "" {
 		ns = v
 	}
@@ -252,7 +302,14 @@ func (d *Driver) ValidateVolumeCapabilities(ctx context.Context, req *csi.Valida
 		return nil, status.Errorf(codes.Internal, "%v", err)
 	}
 	if !st.Exists {
-		return nil, status.Errorf(codes.NotFound, "volume %s not found", req.GetVolumeId())
+		// a read-only volume from a snapshot has no container, only its record
+		_, sname, err := d.cfg.Containers.SnapshotOfVolume(ctx, req.GetVolumeId())
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "%v", err)
+		}
+		if sname == "" {
+			return nil, status.Errorf(codes.NotFound, "volume %s not found", req.GetVolumeId())
+		}
 	}
 	for _, c := range req.GetVolumeCapabilities() {
 		if c.GetBlock() != nil {
@@ -297,4 +354,172 @@ func (d *Driver) ControllerUnpublishVolume(context.Context, *csi.ControllerUnpub
 // String helper for tests/logs.
 func volumeSummary(v *csi.Volume) string {
 	return fmt.Sprintf("%s pool=%s cont=%s", v.GetVolumeId(), v.GetVolumeContext()[ctxPool], v.GetVolumeContext()[ctxContainer])
+}
+
+// splitID turns a volume or snapshot id into the namespace and name of its CR:
+// ids are the bare name in the driver's namespace, or ns/name.
+func (d *Driver) splitID(id string) (string, string) {
+	if i := strings.IndexByte(id, '/'); i > 0 {
+		return id[:i], id[i+1:]
+	}
+	return d.cfg.Namespace, id
+}
+
+// CreateSnapshot asks daos-operator for a DaosContainerSnapshot of the volume's
+// DaosContainer and reports it ready once the operator has taken it. The CR is
+// named after the CSI snapshot (snapshot-<uid>), so retries are idempotent;
+// csi-snapshotter calls again until ReadyToUse.
+func (d *Driver) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshotRequest) (*csi.CreateSnapshotResponse, error) {
+	name, src := req.GetName(), req.GetSourceVolumeId()
+	if name == "" || src == "" {
+		return nil, status.Error(codes.InvalidArgument, "name and source volume id are required")
+	}
+	ns, cont := d.splitID(src)
+	c, err := d.cfg.Containers.GetContainer(ctx, ns, cont)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "get DaosContainer %s/%s: %v", ns, cont, err)
+	}
+	if !c.Exists {
+		return nil, status.Errorf(codes.NotFound, "volume %s has no DaosContainer %s/%s", src, ns, cont)
+	}
+	if st, err := d.cfg.Containers.GetSnapshot(ctx, ns, name); err != nil {
+		return nil, status.Errorf(codes.Internal, "get DaosContainerSnapshot %s/%s: %v", ns, name, err)
+	} else if st.Exists && st.ContainerRef != cont {
+		return nil, status.Errorf(codes.AlreadyExists, "snapshot %s exists for another volume (%s)", name, st.ContainerRef)
+	} else if st.Exists && st.ContainerUUID != "" && c.UUID == "" {
+		// the source is being (re-)created: which container the snapshot is of cannot be told yet
+		return nil, status.Errorf(codes.Unavailable, "volume %s has no container uuid yet (DaosContainer %s/%s not ready); retry", src, ns, cont)
+	} else if st.Exists && st.ContainerUUID != "" && st.ContainerUUID != c.UUID {
+		return nil, status.Errorf(codes.AlreadyExists, "snapshot %s was taken of an earlier container %s (uuid %s); volume %s is now uuid %s", name, cont, st.ContainerUUID, src, c.UUID)
+	}
+	if err := d.cfg.Containers.CreateSnapshot(ctx, ns, name, cont); err != nil {
+		return nil, status.Errorf(codes.Internal, "create DaosContainerSnapshot %s/%s: %v", ns, name, err)
+	}
+	deadline := time.Now().Add(createWaitBudget)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+		deadline = dl.Add(-2 * time.Second)
+	}
+	var st *SnapshotStatus
+	for {
+		if st, err = d.cfg.Containers.GetSnapshot(ctx, ns, name); err != nil {
+			return nil, status.Errorf(codes.Internal, "get DaosContainerSnapshot %s/%s: %v", ns, name, err)
+		}
+		if st.Ready && st.Epoch != "" {
+			break
+		}
+		if strings.HasSuffix(st.Reason, "Failed") || st.Reason == "SnapshotMissing" || st.Reason == "ContainerReplaced" {
+			return nil, status.Errorf(codes.Internal, "DaosContainerSnapshot %s/%s: %s: %s", ns, name, st.Reason, st.Message)
+		}
+		if time.Now().After(deadline) {
+			break // not ready yet: csi-snapshotter asks again
+		}
+		select {
+		case <-ctx.Done():
+			return nil, status.Error(codes.Canceled, ctx.Err().Error())
+		case <-time.After(createPoll):
+		}
+	}
+	id := name
+	if ns != d.cfg.Namespace {
+		id = ns + "/" + name
+	}
+	klog.InfoS("snapshot", "snapshot", id, "volume", src, "ready", st.Ready, "epoch", st.Epoch)
+	return &csi.CreateSnapshotResponse{Snapshot: &csi.Snapshot{
+		SnapshotId: id, SourceVolumeId: src, ReadyToUse: st.Ready && st.Epoch != "",
+		CreationTime: timestamppb.New(st.CreationTime),
+	}}, nil
+}
+
+// DeleteSnapshot destroys the DAOS snapshot (VolumeSnapshotContent deletionPolicy
+// Delete is that decision). It refuses while a volume restored from it still
+// exists: destroying the epoch would pull the data from under that mount.
+func (d *Driver) DeleteSnapshot(ctx context.Context, req *csi.DeleteSnapshotRequest) (*csi.DeleteSnapshotResponse, error) {
+	id := req.GetSnapshotId()
+	if id == "" {
+		return nil, status.Error(codes.InvalidArgument, "snapshot id is required")
+	}
+	ns, name := d.splitID(id)
+	st, err := d.cfg.Containers.GetSnapshot(ctx, ns, name)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "get DaosContainerSnapshot %s/%s: %v", ns, name, err)
+	}
+	if !st.Exists {
+		return &csi.DeleteSnapshotResponse{}, nil
+	}
+	// volumes restored from it: recorded ones (a PV may not exist yet) and PVs
+	used := append([]string(nil), st.Volumes...)
+	if st.Epoch != "" {
+		pvs, err := d.cfg.Containers.VolumesOfSnapshot(ctx, d.cfg.Name, st.ContainerUUID, st.Epoch)
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "list volumes of snapshot %s: %v", id, err)
+		}
+		for _, pv := range pvs {
+			if !slices.Contains(used, pv) {
+				used = append(used, pv)
+			}
+		}
+	}
+	if len(used) > 0 {
+		return nil, status.Errorf(codes.FailedPrecondition, "snapshot %s is still used by volumes %v restored from it; delete them first (a volume recorded on the snapshot whose PV never came to be is released by removing its %s<volume> annotation)", id, used, volumeRefPrefix)
+	}
+	if err := d.cfg.Containers.DeleteSnapshot(ctx, ns, name); errors.Is(err, ErrSnapshotInUse) {
+		return nil, status.Errorf(codes.FailedPrecondition, "snapshot %s: a volume was restored from it meanwhile; delete it first", id)
+	} else if err != nil {
+		return nil, status.Errorf(codes.Internal, "delete DaosContainerSnapshot %s/%s: %v", ns, name, err)
+	}
+	klog.InfoS("snapshot deleted", "snapshot", id)
+	return &csi.DeleteSnapshotResponse{}, nil
+}
+
+// volumeFromSnapshot "restores" a snapshot for readers only: the volume is the
+// snapshot itself, mounted with dfuse --snap-epoch (DAOS 2.8 cannot roll a
+// container back). Nothing is created or copied in DAOS, and DeleteVolume of it
+// finds no DaosContainer to destroy. Writable access modes take the copy path
+// in CreateVolume instead.
+func (d *Driver) volumeFromSnapshot(ctx context.Context, req *csi.CreateVolumeRequest, snapID string) (*csi.CreateVolumeResponse, error) {
+	ns, name := d.splitID(snapID)
+	st, err := d.cfg.Containers.GetSnapshot(ctx, ns, name)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "get DaosContainerSnapshot %s/%s: %v", ns, name, err)
+	}
+	if !st.Exists {
+		return nil, status.Errorf(codes.NotFound, "snapshot %s does not exist", snapID)
+	}
+	if !st.Ready || st.Epoch == "" {
+		return nil, status.Errorf(codes.Unavailable, "snapshot %s is not ready yet (%s); retry", snapID, st.Reason)
+	}
+	c, err := d.cfg.Containers.GetContainer(ctx, ns, st.ContainerRef)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "get DaosContainer %s/%s: %v", ns, st.ContainerRef, err)
+	}
+	if !c.Exists || c.UUID != st.ContainerUUID {
+		return nil, status.Errorf(codes.FailedPrecondition, "the container snapshot %s was taken of is gone or was re-created", snapID)
+	}
+	pool, err := d.cfg.Containers.GetPool(ctx, c.PoolRef)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "get DaosPool %s: %v", c.PoolRef, err)
+	}
+	// one name, one source: the same name asked from another snapshot is another volume
+	if sns, sname, err := d.cfg.Containers.SnapshotOfVolume(ctx, req.GetName()); err != nil {
+		return nil, status.Errorf(codes.Internal, "find the snapshot of volume %s: %v", req.GetName(), err)
+	} else if sname != "" && (sns != ns || sname != name) {
+		return nil, status.Errorf(codes.AlreadyExists, "volume %s already exists from snapshot %s/%s", req.GetName(), sns, sname)
+	}
+	// recorded before the volume is handed out, so the snapshot is not deleted
+	// between this answer and the PV being saved
+	if err := d.cfg.Containers.RefSnapshotVolume(ctx, ns, name, req.GetName(), true); errors.Is(err, ErrSnapshotDeleting) {
+		return nil, status.Errorf(codes.NotFound, "snapshot %s is being deleted", snapID)
+	} else if err != nil {
+		return nil, status.Errorf(codes.Internal, "record volume %s on snapshot %s: %v", req.GetName(), snapID, err)
+	}
+	klog.InfoS("volume from snapshot", "volume", req.GetName(), "snapshot", snapID, "epoch", st.Epoch)
+	return &csi.CreateVolumeResponse{Volume: &csi.Volume{
+		VolumeId:      req.GetName(),
+		CapacityBytes: req.GetCapacityRange().GetRequiredBytes(),
+		ContentSource: req.GetVolumeContentSource(),
+		VolumeContext: map[string]string{
+			ctxPool: pool.Label, ctxContainer: c.Label, ctxPoolUUID: st.PoolUUID, ctxContUUID: st.ContainerUUID,
+			ctxSnapEpoch: st.Epoch, ParamDestroyOnDele: "false",
+		},
+	}}, nil
 }

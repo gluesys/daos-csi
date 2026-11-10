@@ -37,11 +37,26 @@ type Mounter interface {
 	IsLikelyNotMountPoint(file string) (bool, error)
 }
 
+// FuseSource is what one dfuse mounts: a container, or one snapshot of it.
+type FuseSource struct {
+	Pool, Container string
+	// SnapEpoch, when set, mounts that snapshot of the container instead of the
+	// container itself (dfuse --snap-epoch). dfuse mounts snapshots read-only.
+	SnapEpoch string
+}
+
+func (s FuseSource) String() string {
+	if s.SnapEpoch != "" {
+		return s.Pool + "/" + s.Container + "@" + s.SnapEpoch
+	}
+	return s.Pool + "/" + s.Container
+}
+
 // FuseRunner starts and stops dfuse for one volume.
 type FuseRunner interface {
-	// Start runs dfuse for pool/container at mountpoint and returns once the
-	// mount is visible (or fails).
-	Start(ctx context.Context, pool, container, mountpoint string) error
+	// Start runs dfuse for src at mountpoint and returns once the mount is
+	// visible (or fails).
+	Start(ctx context.Context, src FuseSource, mountpoint string) error
 	// Stop unmounts mountpoint and ends the dfuse process.
 	Stop(ctx context.Context, mountpoint string) error
 	// Running reports whether this process owns a dfuse for mountpoint.
@@ -83,7 +98,7 @@ func NewDfuseRunner(m Mounter, extra ...string) *DfuseRunner {
 	return &DfuseRunner{Bin: "dfuse", Umount: "fusermount3", Args: extra, Mounter: m, procs: map[string]*exec.Cmd{}}
 }
 
-func (r *DfuseRunner) Start(ctx context.Context, pool, container, mountpoint string) error {
+func (r *DfuseRunner) Start(ctx context.Context, src FuseSource, mountpoint string) error {
 	l := r.lockFor(mountpoint)
 	l.Lock()
 	defer l.Unlock()
@@ -106,7 +121,11 @@ func (r *DfuseRunner) Start(ctx context.Context, pool, container, mountpoint str
 	if err := os.MkdirAll(mountpoint, 0o755); err != nil {
 		return err
 	}
-	args := append([]string{"--pool", pool, "--container", container, "--mountpoint", mountpoint, "--foreground"}, r.Args...)
+	args := []string{"--pool", src.Pool, "--container", src.Container, "--mountpoint", mountpoint, "--foreground"}
+	if src.SnapEpoch != "" {
+		args = append(args, "--snap-epoch", src.SnapEpoch)
+	}
+	args = append(args, r.Args...)
 	cmd := exec.Command(r.Bin, args...)
 	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
 	if err := cmd.Start(); err != nil {

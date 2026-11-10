@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Gluesys Co., Ltd.
+#
+# Not in kustomization.yaml: it needs the VolumeSnapshot CRDs (external-snapshotter),
+# which a cluster may not have. Apply it after installing them.
+#
+# A snapshot is a DaosContainerSnapshot (daos-operator). A PVC restored from it
+# (dataSource: VolumeSnapshot) is read-only: request ReadOnlyMany. DAOS 2.8 cannot
+# roll a container back, and a writable copy is not implemented.
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshotClass
+metadata:
+  name: daos-snapshot
+driver: daos.csi.gluesys.com
+deletionPolicy: Delete   # destroys the DAOS snapshot; Retain keeps it (and its space)

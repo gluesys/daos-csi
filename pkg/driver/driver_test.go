@@ -29,6 +29,8 @@ import (
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/kubernetes-csi/csi-test/v5/pkg/sanity"
+	"github.com/onsi/ginkgo/v2"
+	"github.com/onsi/gomega"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -36,6 +38,11 @@ import (
 func rwx() *csi.VolumeCapability {
 	return &csi.VolumeCapability{AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
 		AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER}}
+}
+
+func rox() *csi.VolumeCapability {
+	return &csi.VolumeCapability{AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
+		AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_READER_ONLY}}
 }
 
 func newTestDriver(t *testing.T, crs *fakeCRs, fuse *fakeFuse, mounts *fakeMounts) *Driver {
@@ -156,7 +163,7 @@ func TestNodeStagePublishAndRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	mnt := d.stagePath("pvc-1")
-	if got := fuse.running[mnt]; got != [2]string{"pu", "cu"} {
+	if got := fuse.running[mnt]; got != (FuseSource{Pool: "pu", Container: "cu"}) {
 		t.Fatalf("dfuse must use UUIDs when present: %v", got)
 	}
 	// kubelet refuses UnmountDevice while the staging path has a mount reference outside its
@@ -315,6 +322,7 @@ func TestSanity(t *testing.T) {
 	dir := t.TempDir()
 	sock := filepath.Join(dir, "csi.sock")
 	crs, fuse, mounts := newFakeCRs(), newFakeFuse(), newFakeMounts()
+	crs.autoSnap = true
 	d, err := New(Config{Endpoint: "unix://" + sock, NodeID: "node-a", Containers: crs, Namespace: "daos-csi", Mounter: mounts, Fuse: fuse, StagingDir: filepath.Join(dir, "state")})
 	if err != nil {
 		t.Fatal(err)
@@ -329,7 +337,10 @@ func TestSanity(t *testing.T) {
 	cfg.TestVolumeParameters = map[string]string{ParamPool: "kv"}
 	cfg.TestVolumeSize = 1 << 30
 	cfg.IdempotentCount = 2
-	sanity.Test(t, cfg)
+	sanity.GinkgoTest(&cfg)
+	gomega.RegisterFailHandler(ginkgo.Fail)
+	suite, reporter := ginkgo.GinkgoConfiguration()
+	ginkgo.RunSpecs(t, "CSI sanity", suite, reporter)
 }
 
 // A bind mount that stays on the same filesystem is invisible to
@@ -547,5 +558,203 @@ func TestRecoveryRetriesUntilDfuseComesBack(t *testing.T) {
 	}
 	if _, ok := mounts.mounts[staging]; ok {
 		t.Fatalf("recovery must not bind the staging path: %v", mounts.mounts)
+	}
+}
+
+// A PV daos-operator creates for a DaosContainerSnapshot carries snapshotEpoch: dfuse must
+// mount that snapshot (--snap-epoch), only for readers, read-only even when the pod does
+// not ask, and a plugin restart must bring the snapshot back, not the live container.
+func TestNodeStagesASnapshotReadOnly(t *testing.T) {
+	ctx := context.Background()
+	fuse, mounts := newFakeFuse(), newFakeMounts()
+	d := newTestDriver(t, newFakeCRs(), fuse, mounts)
+	staging, target := filepath.Join(t.TempDir(), "staging"), filepath.Join(t.TempDir(), "target")
+	vc := map[string]string{ctxPool: "kv", ctxContainer: "c1", ctxPoolUUID: "pu", ctxContUUID: "cu", ctxSnapEpoch: "1234"}
+
+	_, err := d.NodeStageVolume(ctx, &csi.NodeStageVolumeRequest{VolumeId: "snap-1", StagingTargetPath: staging, VolumeCapability: rwx(), VolumeContext: vc})
+	if status.Code(err) != codes.InvalidArgument || fuse.starts != 0 {
+		t.Fatalf("a writer must be refused before dfuse runs: %v starts=%d", err, fuse.starts)
+	}
+	if _, err := d.NodeStageVolume(ctx, &csi.NodeStageVolumeRequest{VolumeId: "snap-1", StagingTargetPath: staging, VolumeCapability: rox(), VolumeContext: vc}); err != nil {
+		t.Fatal(err)
+	}
+	mnt := d.stagePath("snap-1")
+	if got := fuse.running[mnt]; got != (FuseSource{Pool: "pu", Container: "cu", SnapEpoch: "1234"}) {
+		t.Fatalf("dfuse must mount the snapshot: %v", got)
+	}
+	if _, err := d.NodePublishVolume(ctx, &csi.NodePublishVolumeRequest{VolumeId: "snap-1", StagingTargetPath: staging, TargetPath: target,
+		VolumeCapability: rox(), VolumeContext: vc, Readonly: false}); err != nil {
+		t.Fatal(err)
+	}
+	if o := strings.Join(mounts.opts[target], ","); o != "bind,ro" {
+		t.Fatalf("a snapshot is bound read-only whatever the pod asks: %q", o)
+	}
+	if st, err := d.loadState("snap-1"); err != nil || st.SnapEpoch != "1234" {
+		t.Fatalf("state must remember the epoch for recovery: %+v %v", st, err)
+	}
+	fuse2 := newFakeFuse()
+	d2, _ := New(Config{Endpoint: "unix:///tmp/x.sock", NodeID: "node-a", Containers: newFakeCRs(), Namespace: "n", Mounter: mounts, Fuse: fuse2, StagingDir: d.cfg.StagingDir})
+	if err := d2.recoverMounts(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := fuse2.running[mnt]; got.SnapEpoch != "1234" {
+		t.Fatalf("recovery must mount the snapshot again, not the live container: %v", got)
+	}
+}
+
+// CSI snapshots go through daos-operator: CreateSnapshot makes a DaosContainerSnapshot
+// and reports ready once the operator has taken it. A read-only volume from a snapshot
+// is that snapshot (DAOS 2.8 has no rollback) and nothing is destroyed with it; a
+// writable one is a new container the operator fills with a copy (restoreFrom).
+func TestSnapshotsAndRestores(t *testing.T) {
+	ctx := context.Background()
+	crs := newFakeCRs()
+	d := newTestDriver(t, crs, newFakeFuse(), newFakeMounts())
+	if _, err := d.CreateVolume(ctx, &csi.CreateVolumeRequest{Name: "pvc-src", VolumeCapabilities: []*csi.VolumeCapability{rwx()},
+		Parameters: map[string]string{ParamPool: "kv"}}); err != nil {
+		t.Fatal(err)
+	}
+	caps, _ := d.ControllerGetCapabilities(ctx, &csi.ControllerGetCapabilitiesRequest{})
+	if !strings.Contains(caps.String(), "CREATE_DELETE_SNAPSHOT") {
+		t.Fatalf("snapshot capability must be advertised: %v", caps)
+	}
+
+	// the operator has not taken it within the wait: not ready, no error, asked again later
+	ctxShort, cancel := context.WithTimeout(ctx, 3*time.Second)
+	resp, err := d.CreateSnapshot(ctxShort, &csi.CreateSnapshotRequest{Name: "snapshot-1", SourceVolumeId: "pvc-src"})
+	cancel()
+	if err != nil || resp.GetSnapshot().GetReadyToUse() {
+		t.Fatalf("not taken yet must be ReadyToUse=false: %v %v", resp, err)
+	}
+	if got := crs.snapshots[key("daos-csi", "snapshot-1")].ContainerRef; got != "pvc-src" {
+		t.Fatalf("DaosContainerSnapshot must point at the volume's DaosContainer: %q", got)
+	}
+	crs.takeSnapshot("daos-csi", "snapshot-1", "4242")
+	resp, err = d.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{Name: "snapshot-1", SourceVolumeId: "pvc-src"})
+	if err != nil || !resp.GetSnapshot().GetReadyToUse() || resp.GetSnapshot().GetSnapshotId() != "snapshot-1" {
+		t.Fatalf("taken: %v %v", resp, err)
+	}
+	if _, err := d.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{Name: "snapshot-1", SourceVolumeId: "pvc-other"}); status.Code(err) == codes.OK {
+		t.Fatal("same snapshot name for another volume must fail")
+	}
+
+	src := &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Snapshot{Snapshot: &csi.VolumeContentSource_SnapshotSource{SnapshotId: "snapshot-1"}}}
+	// writable: a new container that daos-operator fills with a copy of the snapshot
+	w, err := d.CreateVolume(ctx, &csi.CreateVolumeRequest{Name: "pvc-copy", VolumeCapabilities: []*csi.VolumeCapability{rwx()},
+		Parameters: map[string]string{ParamPool: "kv"}, VolumeContentSource: src})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := crs.containers[key("daos-csi", "pvc-copy")]; got.RestoreFrom != "snapshot-1" || got.PoolRef != "kv" {
+		t.Fatalf("a writable restore must create a DaosContainer with restoreFrom: %+v", got)
+	}
+	if w.GetVolume().GetContentSource().GetSnapshot().GetSnapshotId() != "snapshot-1" || w.GetVolume().GetVolumeContext()[ctxSnapEpoch] != "" ||
+		w.GetVolume().GetVolumeContext()[ctxContUUID] != "cont-uuid-pvc-copy" {
+		t.Fatalf("the copy is its own writable container: %v", w.GetVolume())
+	}
+	if _, err := d.CreateVolume(ctx, &csi.CreateVolumeRequest{Name: "pvc-copy2", VolumeCapabilities: []*csi.VolumeCapability{rwx()},
+		Parameters: map[string]string{ParamPool: "kv", ParamNamespace: "elsewhere"}, VolumeContentSource: src}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("a copy in another namespace than the snapshot must be refused: %v", err)
+	}
+	missing := &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Snapshot{Snapshot: &csi.VolumeContentSource_SnapshotSource{SnapshotId: "nope"}}}
+	if _, err := d.CreateVolume(ctx, &csi.CreateVolumeRequest{Name: "pvc-copy3", VolumeCapabilities: []*csi.VolumeCapability{rwx()},
+		Parameters: map[string]string{ParamPool: "kv"}, VolumeContentSource: missing}); status.Code(err) != codes.NotFound {
+		t.Fatalf("a missing snapshot is NotFound: %v", err)
+	}
+	crs.failReason = "RestoreFailed"
+	if _, err := d.CreateVolume(ctx, &csi.CreateVolumeRequest{Name: "pvc-copy4", VolumeCapabilities: []*csi.VolumeCapability{rwx()},
+		Parameters: map[string]string{ParamPool: "kv"}, VolumeContentSource: src}); status.Code(err) != codes.Internal {
+		t.Fatalf("a failed copy is reported: %v", err)
+	}
+	crs.failReason = ""
+	v, err := d.CreateVolume(ctx, &csi.CreateVolumeRequest{Name: "pvc-restore", VolumeCapabilities: []*csi.VolumeCapability{rox()}, VolumeContentSource: src})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vc := v.GetVolume().GetVolumeContext()
+	if vc[ctxSnapEpoch] != "4242" || vc[ctxContUUID] != "cont-uuid-pvc-src" || vc[ctxContainer] != "pvc-src" || vc[ParamDestroyOnDele] != "false" {
+		t.Fatalf("restored volume must point at the snapshot of the source container: %v", vc)
+	}
+	if _, ok := crs.containers[key("daos-csi", "pvc-restore")]; ok {
+		t.Fatal("a read-only restore must not create a container")
+	}
+	if crs.snapRefs["pvc-restore"] != key("daos-csi", "snapshot-1") {
+		t.Fatalf("the read-only volume must be recorded on its snapshot before it is handed out: %v", crs.snapRefs)
+	}
+	if r, err := d.ValidateVolumeCapabilities(ctx, &csi.ValidateVolumeCapabilitiesRequest{VolumeId: "pvc-restore", VolumeCapabilities: []*csi.VolumeCapability{rox()}}); err != nil || r.GetConfirmed() == nil {
+		t.Fatalf("a read-only restore has no container but is a volume: %v %v", r, err)
+	}
+	if _, err := d.CreateVolume(ctx, &csi.CreateVolumeRequest{Name: "pvc-restore", VolumeCapabilities: []*csi.VolumeCapability{rox()}, VolumeContentSource: src}); err != nil {
+		t.Fatalf("a retry of the same restore is idempotent: %v", err)
+	}
+	crs.autoSnap = true
+	if _, err := d.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{Name: "snapshot-2", SourceVolumeId: "pvc-src"}); err != nil {
+		t.Fatal(err)
+	}
+	crs.autoSnap = false
+	src2 := &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Snapshot{Snapshot: &csi.VolumeContentSource_SnapshotSource{SnapshotId: "snapshot-2"}}}
+	if _, err := d.CreateVolume(ctx, &csi.CreateVolumeRequest{Name: "pvc-restore", VolumeCapabilities: []*csi.VolumeCapability{rox()}, VolumeContentSource: src2}); status.Code(err) != codes.AlreadyExists {
+		t.Fatalf("the same volume name from another snapshot must be AlreadyExists: %v", err)
+	}
+	crs.snapshots[key("daos-csi", "snapshot-2")].ContainerUUID = "cont-uuid-earlier"
+	if _, err := d.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{Name: "snapshot-2", SourceVolumeId: "pvc-src"}); status.Code(err) != codes.AlreadyExists {
+		t.Fatalf("a snapshot of an earlier container of the same name is not this volume's: %v", err)
+	}
+	crs.autoReady, crs.ready[key("daos-csi", "pvc-src")] = false, false
+	if _, err := d.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{Name: "snapshot-2", SourceVolumeId: "pvc-src"}); status.Code(err) != codes.Unavailable {
+		t.Fatalf("while the source has no uuid yet, a snapshot of the same name cannot be told to be its: %v", err)
+	}
+	crs.autoReady = true
+	if _, err := d.DeleteSnapshot(ctx, &csi.DeleteSnapshotRequest{SnapshotId: "snapshot-1"}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("a recorded read-only volume holds the snapshot even before its PV exists: %v", err)
+	}
+
+	crs.snapVolumes = []string{"pvc-restore"}
+	if _, err := d.DeleteSnapshot(ctx, &csi.DeleteSnapshotRequest{SnapshotId: "snapshot-1"}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("a snapshot still mounted by a restored volume must not be destroyed: %v", err)
+	}
+	crs.snapVolumes = nil
+	if _, err := d.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: "pvc-restore"}); err != nil {
+		t.Fatal(err)
+	}
+	if crs.destroyed[key("daos-csi", "pvc-src")] {
+		t.Fatal("deleting the restored volume must not touch the source container")
+	}
+	if _, ok := crs.snapRefs["pvc-restore"]; ok {
+		t.Fatal("deleting the read-only volume must release its snapshot")
+	}
+	if _, err := d.DeleteSnapshot(ctx, &csi.DeleteSnapshotRequest{SnapshotId: "snapshot-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := crs.snapshots[key("daos-csi", "snapshot-1")]; ok {
+		t.Fatal("DeleteSnapshot must delete the DaosContainerSnapshot")
+	}
+}
+
+func TestVolumesOutsideTheDriverNamespaceCarryIt(t *testing.T) {
+	ctx := context.Background()
+	crs := newFakeCRs()
+	crs.autoSnap = true
+	d := newTestDriver(t, crs, newFakeFuse(), newFakeMounts())
+	v, err := d.CreateVolume(ctx, &csi.CreateVolumeRequest{Name: "pvc-team", VolumeCapabilities: []*csi.VolumeCapability{rwx()},
+		Parameters: map[string]string{ParamPool: "kv", ParamNamespace: "team"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.GetVolume().GetVolumeId() != "team/pvc-team" {
+		t.Fatalf("the id must say the namespace: %q", v.GetVolume().GetVolumeId())
+	}
+	sn, err := d.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{Name: "snap-team", SourceVolumeId: v.GetVolume().GetVolumeId()})
+	if err != nil || sn.GetSnapshot().GetSnapshotId() != "team/snap-team" {
+		t.Fatalf("a snapshot of it is found in its namespace: %v %v", sn, err)
+	}
+	if strings.Contains(strings.TrimPrefix(d.stagePath("team/pvc-team"), d.cfg.StagingDir), "team/") || strings.Contains(filepath.Base(d.statePath("team/pvc-team")), "/") {
+		t.Fatalf("node paths must stay one element: %s %s", d.stagePath("team/pvc-team"), d.statePath("team/pvc-team"))
+	}
+	if _, err := d.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: "team/pvc-team"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := crs.containers[key("team", "pvc-team")]; ok {
+		t.Fatal("DeleteVolume must find the container in its namespace")
 	}
 }

@@ -19,14 +19,21 @@ package driver
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
+	"sort"
 	"strconv"
+	"strings"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/util/retry"
 )
 
 // The driver reads and writes the operator's CRDs as unstructured objects so
@@ -35,6 +42,8 @@ import (
 var (
 	gvrContainer = schema.GroupVersionResource{Group: "daos.gluesys.com", Version: "v1alpha1", Resource: "daoscontainers"}
 	gvrPool      = schema.GroupVersionResource{Group: "daos.gluesys.com", Version: "v1alpha1", Resource: "daospools"}
+	gvrSnapshot  = schema.GroupVersionResource{Group: "daos.gluesys.com", Version: "v1alpha1", Resource: "daoscontainersnapshots"}
+	gvrPV        = schema.GroupVersionResource{Version: "v1", Resource: "persistentvolumes"}
 )
 
 const (
@@ -64,6 +73,9 @@ type ContainerSpec struct {
 	VolumeID        string
 	Labels          map[string]string
 	CapacityBytes   int64
+	// RestoreFrom names a DaosContainerSnapshot in Namespace the operator copies
+	// into the new container before it is Ready (spec.restoreFrom).
+	RestoreFrom string
 }
 
 // ContainerStatus is what the driver reads back.
@@ -76,7 +88,28 @@ type ContainerStatus struct {
 	Reason   string
 	// CapacityBytes is what the volume was created with (annotation), 0 if unknown.
 	CapacityBytes int64
+	// PoolRef and Label locate the container for a volume restored from a snapshot.
+	PoolRef, Label string
 }
+
+// SnapshotStatus is the subset of a DaosContainerSnapshot the driver needs.
+type SnapshotStatus struct {
+	Exists        bool
+	ContainerRef  string
+	Ready         bool
+	Epoch         string
+	ContainerUUID string
+	PoolUUID      string
+	// CreationTime is when DAOS took it, or when the object was created until then.
+	CreationTime time.Time
+	Reason       string
+	Message      string
+	// Volumes are the read-only volumes recorded on it (RefSnapshotVolume).
+	Volumes []string
+}
+
+// LabelSnapshot marks DaosContainerSnapshots created by this driver (value = snapshot id).
+const LabelSnapshot = "csi.daos.gluesys.com/snapshot"
 
 // PoolStatus is the subset of DaosPool the driver needs.
 type PoolStatus struct {
@@ -93,6 +126,42 @@ type ContainerClient interface {
 	GetContainer(ctx context.Context, ns, name string) (*ContainerStatus, error)
 	DeleteContainer(ctx context.Context, ns, name string, destroy bool) error
 	GetPool(ctx context.Context, name string) (*PoolStatus, error)
+	// CreateSnapshot makes a DaosContainerSnapshot of DaosContainer containerRef.
+	CreateSnapshot(ctx context.Context, ns, name, containerRef string) error
+	GetSnapshot(ctx context.Context, ns, name string) (*SnapshotStatus, error)
+	// DeleteSnapshot deletes it with the operator's destroy approval set. It
+	// returns ErrSnapshotInUse, and deletes nothing, when a read-only volume is
+	// recorded on it: the check, the approval and the delete are one optimistic
+	// transition, so a volume recorded meanwhile stops the delete.
+	DeleteSnapshot(ctx context.Context, ns, name string) error
+	// VolumesOfSnapshot lists the PVs of this driver mounting that snapshot.
+	VolumesOfSnapshot(ctx context.Context, driver, containerUUID, epoch string) ([]string, error)
+	// RefSnapshotVolume records (add) or drops the read-only volume vol on the
+	// snapshot, so the snapshot knows it is in use before the PV exists. Adding
+	// fails with ErrSnapshotDeleting once the snapshot is being deleted.
+	RefSnapshotVolume(ctx context.Context, ns, name, vol string, add bool) error
+	// SnapshotOfVolume finds the snapshot read-only volume vol was made from.
+	SnapshotOfVolume(ctx context.Context, vol string) (ns, name string, err error)
+}
+
+// ErrSnapshotInUse: DeleteSnapshot found a read-only volume recorded on the snapshot.
+var ErrSnapshotInUse = errors.New("snapshot has read-only volumes recorded on it")
+
+// ErrSnapshotDeleting: RefSnapshotVolume(add) on a snapshot being deleted.
+var ErrSnapshotDeleting = errors.New("snapshot is being deleted")
+
+// volumeRefPrefix + volume name is the annotation that records a read-only
+// volume on its snapshot (see RefSnapshotVolume).
+const volumeRefPrefix = "csi.daos.gluesys.com/volume."
+
+// volumeRefKey is that annotation for vol; names too long for an annotation
+// key are hashed.
+func volumeRefKey(vol string) string {
+	if len(vol) <= 63-len("volume.") {
+		return volumeRefPrefix + vol
+	}
+	h := sha256.Sum256([]byte(vol))
+	return volumeRefPrefix + "h-" + hex.EncodeToString(h[:16])
 }
 
 // DynamicClient is the real ContainerClient.
@@ -128,6 +197,9 @@ func (c *DynamicClient) CreateContainer(ctx context.Context, s ContainerSpec) er
 		}
 		spec["properties"] = p
 	}
+	if s.RestoreFrom != "" {
+		spec["restoreFrom"] = map[string]any{"snapshotRef": s.RestoreFrom}
+	}
 	labels := map[string]any{LabelVolume: s.VolumeID, "app.kubernetes.io/managed-by": "daos-csi"}
 	for k, v := range s.Labels {
 		labels[k] = v
@@ -157,6 +229,11 @@ func (c *DynamicClient) GetContainer(ctx context.Context, ns, name string) (*Con
 	st.UUID, _, _ = unstructured.NestedString(u.Object, "status", "uuid")
 	st.PoolUUID, _, _ = unstructured.NestedString(u.Object, "status", "poolUUID")
 	st.Ready, _, _ = unstructured.NestedBool(u.Object, "status", "ready")
+	st.PoolRef, _, _ = unstructured.NestedString(u.Object, "spec", "poolRef")
+	st.Label, _, _ = unstructured.NestedString(u.Object, "spec", "label")
+	if st.Label == "" {
+		st.Label = name
+	}
 	if v := u.GetAnnotations()[AnnotationCapacity]; v != "" {
 		st.CapacityBytes, _ = strconv.ParseInt(v, 10, 64)
 	}
@@ -217,6 +294,162 @@ func (c *DynamicClient) GetPool(ctx context.Context, name string) (*PoolStatus, 
 		p.Label = name
 	}
 	return p, nil
+}
+
+func (c *DynamicClient) CreateSnapshot(ctx context.Context, ns, name, containerRef string) error {
+	obj := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "daos.gluesys.com/v1alpha1", "kind": "DaosContainerSnapshot",
+		"metadata": map[string]any{"name": name, "namespace": ns,
+			"labels": map[string]any{LabelSnapshot: name, "app.kubernetes.io/managed-by": "daos-csi"}},
+		"spec": map[string]any{"containerRef": containerRef},
+	}}
+	_, err := c.Dyn.Resource(gvrSnapshot).Namespace(ns).Create(ctx, obj, metav1.CreateOptions{})
+	if apierrors.IsAlreadyExists(err) {
+		return nil
+	}
+	return err
+}
+
+func (c *DynamicClient) GetSnapshot(ctx context.Context, ns, name string) (*SnapshotStatus, error) {
+	u, err := c.Dyn.Resource(gvrSnapshot).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return &SnapshotStatus{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	st := &SnapshotStatus{Exists: true, CreationTime: u.GetCreationTimestamp().Time}
+	st.ContainerRef, _, _ = unstructured.NestedString(u.Object, "spec", "containerRef")
+	st.Ready, _, _ = unstructured.NestedBool(u.Object, "status", "ready")
+	st.Epoch, _, _ = unstructured.NestedString(u.Object, "status", "epoch")
+	st.ContainerUUID, _, _ = unstructured.NestedString(u.Object, "status", "containerUUID")
+	st.PoolUUID, _, _ = unstructured.NestedString(u.Object, "status", "poolUUID")
+	for k, v := range u.GetAnnotations() {
+		if strings.HasPrefix(k, volumeRefPrefix) {
+			st.Volumes = append(st.Volumes, v)
+		}
+	}
+	sort.Strings(st.Volumes)
+	if v, _, _ := unstructured.NestedString(u.Object, "status", "creationTime"); v != "" {
+		if t, err := time.Parse(time.RFC3339, v); err == nil {
+			st.CreationTime = t
+		}
+	}
+	conds, _, _ := unstructured.NestedSlice(u.Object, "status", "conditions")
+	for _, c := range conds {
+		m, ok := c.(map[string]any)
+		if ok && m["type"] == "Ready" {
+			st.Message, _ = m["message"].(string)
+			st.Reason, _ = m["reason"].(string)
+		}
+	}
+	return st, nil
+}
+
+func (c *DynamicClient) DeleteSnapshot(ctx context.Context, ns, name string) error {
+	res := c.Dyn.Resource(gvrSnapshot).Namespace(ns)
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		u, err := res.Get(ctx, name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if u.GetDeletionTimestamp() != nil {
+			return nil // already going; refs can no longer be added
+		}
+		ann := u.GetAnnotations()
+		for k := range ann {
+			if strings.HasPrefix(k, volumeRefPrefix) {
+				return ErrSnapshotInUse
+			}
+		}
+		if ann[AnnotationDestroyApproved] != "true" {
+			if ann == nil {
+				ann = map[string]string{}
+			}
+			ann[AnnotationDestroyApproved] = "true"
+			u.SetAnnotations(ann)
+			// resourceVersion of the read above: a volume recorded since conflicts
+			if u, err = res.Update(ctx, u, metav1.UpdateOptions{}); err != nil {
+				return err
+			}
+		}
+		// and a volume recorded after the approval changes the resourceVersion
+		uid, rv := u.GetUID(), u.GetResourceVersion()
+		err = res.Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &rv}})
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	})
+}
+
+func (c *DynamicClient) VolumesOfSnapshot(ctx context.Context, driver, containerUUID, epoch string) ([]string, error) {
+	l, err := c.Dyn.Resource(gvrPV).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, pv := range l.Items {
+		d, _, _ := unstructured.NestedString(pv.Object, "spec", "csi", "driver")
+		attrs, _, _ := unstructured.NestedStringMap(pv.Object, "spec", "csi", "volumeAttributes")
+		if d == driver && attrs[ctxSnapEpoch] == epoch && attrs[ctxContUUID] == containerUUID {
+			out = append(out, pv.GetName())
+		}
+	}
+	return out, nil
+}
+
+func (c *DynamicClient) RefSnapshotVolume(ctx context.Context, ns, name, vol string, add bool) error {
+	res := c.Dyn.Resource(gvrSnapshot).Namespace(ns)
+	k := volumeRefKey(vol)
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		u, err := res.Get(ctx, name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) && !add {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		ann := u.GetAnnotations()
+		if add && u.GetDeletionTimestamp() != nil {
+			return ErrSnapshotDeleting
+		}
+		if _, has := ann[k]; has == add {
+			return nil
+		}
+		if add {
+			if ann == nil {
+				ann = map[string]string{}
+			}
+			ann[k] = vol
+		} else {
+			delete(ann, k)
+		}
+		u.SetAnnotations(ann)
+		_, err = res.Update(ctx, u, metav1.UpdateOptions{})
+		return err
+	})
+}
+
+func (c *DynamicClient) SnapshotOfVolume(ctx context.Context, vol string) (string, string, error) {
+	l, err := c.Dyn.Resource(gvrSnapshot).List(ctx, metav1.ListOptions{}) // also snapshots not made through CSI (pre-provisioned contents)
+	if apierrors.IsForbidden(err) || apierrors.IsNotFound(err) {
+		// snapshots not enabled (no RBAC for them, or no CRD): no volume can be from one
+		return "", "", nil
+	}
+	if err != nil {
+		return "", "", err
+	}
+	k := volumeRefKey(vol)
+	for _, u := range l.Items {
+		if _, ok := u.GetAnnotations()[k]; ok {
+			return u.GetNamespace(), u.GetName(), nil
+		}
+	}
+	return "", "", nil
 }
 
 // String is for logs.

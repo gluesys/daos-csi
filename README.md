@@ -48,6 +48,28 @@ NodeStageVolume 1.06s(dfuse over ofi+verbs) → Publish → 쓰기·읽기 → U
   아직 uuid 가 없으면 0 을 보고한다(추측하지 않는다).
 - csi-sanity 38건 통과(기능을 광고하면 sanity 가 해당 검사를 추가로 돈다).
 
+## 스냅샷 (CREATE_DELETE_SNAPSHOT)
+- `CreateSnapshot` → 원본 볼륨의 DaosContainer 에 대해 `DaosContainerSnapshot` CR(이름 = CSI 스냅샷 이름 `snapshot-<uid>`)을 만들고,
+  daos-operator 가 찍어서 `status.ready`·`status.epoch` 를 채우면 `ReadyToUse` 로 보고한다. 아직이면 `ReadyToUse=false` 로
+  돌려주고 csi-snapshotter 가 다시 묻는다. `DeleteSnapshot` → `destroy-approved` + CR 삭제(DAOS 스냅샷 제거).
+  그 스냅샷에서 복원한 볼륨이 남아 있으면 `FailedPrecondition` 으로 거부한다(마운트 밑에서 epoch 를 지우지 않는다).
+  같은 이름의 스냅샷 CR 이 같은 이름으로 다시 만든 원본 컨테이너가 아닌 옛 컨테이너(UUID 다름)의 것이면 `AlreadyExists`.
+- **복원(`dataSource: VolumeSnapshot`)은 접근 모드로 갈린다.** DAOS 2.8 은 롤백이 없다(`daos_cont_rollback` = -DER_NOSYS).
+  - 읽기 전용(`ReadOnlyMany`/`ReadOnlyOnce` 만): 새 컨테이너를 만들지 않고 원본 컨테이너의 그 스냅샷을 `dfuse --snap-epoch` 로
+    마운트한다(볼륨 속성 `snapshotEpoch`, 복사 없음, 즉시). 복원 볼륨을 지워도 원본 컨테이너는 그대로다.
+    볼륨을 돌려주기 **전에** 스냅샷 CR 에 주석 `csi.daos.gluesys.com/volume.<볼륨>` 으로 기록한다 — PV 가 저장되기 전에
+    `DeleteSnapshot` 이 와도 거부되고, `ValidateVolumeCapabilities` 와 이름 멱등성(같은 이름·다른 스냅샷 = `AlreadyExists`)도
+    이 기록으로 판단한다. `DeleteVolume` 이 기록을 지운다(PV 가 끝내 안 생긴 기록은 주석을 손으로 지우면 풀린다).
+  - 쓰기 가능(그 밖의 모드): StorageClass 의 풀에 새 DaosContainer 를 `spec.restoreFrom.snapshotRef` 와 함께 만들고,
+    daos-operator 가 스냅샷을 `dfuse --snap-epoch` 로 읽어 `daos fs copy` 로 채운 뒤에야 Ready 가 된다(전체 복사 — 데이터 크기만큼
+    시간과 공간이 든다). 복사가 끝날 때까지 `CreateVolume` 은 `Unavailable` 로 돌려주고 provisioner 가 다시 묻는다. 복사본은 독립된
+    컨테이너라 스냅샷을 지워도 남는다. 스냅샷과 같은 네임스페이스(드라이버 `--namespace` 또는 StorageClass `namespace`)에만 만들 수
+    있다. daos-operator 에 `restoreFrom` 이 있어야 한다.
+- 드라이버 `--namespace` 밖(StorageClass `namespace`)에 만든 볼륨의 ID 는 `<ns>/<이름>` 이다(스냅샷·삭제가 ID 만 받으므로).
+  노드의 스테이징·상태 파일 경로에서는 `/` 를 `~` 로 바꾼다.
+- 필요한 것: VolumeSnapshot CRD 와 snapshot-controller(kubernetes-csi/external-snapshotter, 클러스터에 한 번), controller 의
+  `csi-snapshotter` 사이드카(`deploy/controller.yaml`), `deploy/volumesnapshotclass.yaml`(kustomization 밖 — CRD 가 있어야 적용된다).
+
 ## 알려진 제한 (Phase 2)
 - 노드 플러그인 재시작·업그레이드 중 그 노드의 DAOS PV I/O 가 끊긴다(FUSE). 상태 파일로 자동 재마운트한다.
 - 용량은 컨테이너가 아니라 풀에서 강제된다(DAOS 2.8). `CreateVolume` 은 풀 free 보다 큰 요청만 거부한다.
