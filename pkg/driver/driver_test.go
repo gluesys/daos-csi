@@ -700,6 +700,11 @@ func TestSnapshotsAndRestores(t *testing.T) {
 	if _, err := d.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{Name: "snapshot-2", SourceVolumeId: "pvc-src"}); status.Code(err) != codes.AlreadyExists {
 		t.Fatalf("a snapshot of an earlier container of the same name is not this volume's: %v", err)
 	}
+	crs.autoReady, crs.ready[key("daos-csi", "pvc-src")] = false, false
+	if _, err := d.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{Name: "snapshot-2", SourceVolumeId: "pvc-src"}); status.Code(err) != codes.Unavailable {
+		t.Fatalf("while the source has no uuid yet, a snapshot of the same name cannot be told to be its: %v", err)
+	}
+	crs.autoReady = true
 	if _, err := d.DeleteSnapshot(ctx, &csi.DeleteSnapshotRequest{SnapshotId: "snapshot-1"}); status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("a recorded read-only volume holds the snapshot even before its PV exists: %v", err)
 	}

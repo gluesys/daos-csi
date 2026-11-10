@@ -21,6 +21,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -128,16 +129,26 @@ type ContainerClient interface {
 	// CreateSnapshot makes a DaosContainerSnapshot of DaosContainer containerRef.
 	CreateSnapshot(ctx context.Context, ns, name, containerRef string) error
 	GetSnapshot(ctx context.Context, ns, name string) (*SnapshotStatus, error)
-	// DeleteSnapshot deletes it with the operator's destroy approval set.
+	// DeleteSnapshot deletes it with the operator's destroy approval set. It
+	// returns ErrSnapshotInUse, and deletes nothing, when a read-only volume is
+	// recorded on it: the check, the approval and the delete are one optimistic
+	// transition, so a volume recorded meanwhile stops the delete.
 	DeleteSnapshot(ctx context.Context, ns, name string) error
 	// VolumesOfSnapshot lists the PVs of this driver mounting that snapshot.
 	VolumesOfSnapshot(ctx context.Context, driver, containerUUID, epoch string) ([]string, error)
 	// RefSnapshotVolume records (add) or drops the read-only volume vol on the
-	// snapshot, so the snapshot knows it is in use before the PV exists.
+	// snapshot, so the snapshot knows it is in use before the PV exists. Adding
+	// fails with ErrSnapshotDeleting once the snapshot is being deleted.
 	RefSnapshotVolume(ctx context.Context, ns, name, vol string, add bool) error
 	// SnapshotOfVolume finds the snapshot read-only volume vol was made from.
 	SnapshotOfVolume(ctx context.Context, vol string) (ns, name string, err error)
 }
+
+// ErrSnapshotInUse: DeleteSnapshot found a read-only volume recorded on the snapshot.
+var ErrSnapshotInUse = errors.New("snapshot has read-only volumes recorded on it")
+
+// ErrSnapshotDeleting: RefSnapshotVolume(add) on a snapshot being deleted.
+var ErrSnapshotDeleting = errors.New("snapshot is being deleted")
 
 // volumeRefPrefix + volume name is the annotation that records a read-only
 // volume on its snapshot (see RefSnapshotVolume).
@@ -337,27 +348,42 @@ func (c *DynamicClient) GetSnapshot(ctx context.Context, ns, name string) (*Snap
 
 func (c *DynamicClient) DeleteSnapshot(ctx context.Context, ns, name string) error {
 	res := c.Dyn.Resource(gvrSnapshot).Namespace(ns)
-	u, err := res.Get(ctx, name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if ann := u.GetAnnotations(); ann[AnnotationDestroyApproved] != "true" {
-		if ann == nil {
-			ann = map[string]string{}
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		u, err := res.Get(ctx, name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			return nil
 		}
-		ann[AnnotationDestroyApproved] = "true"
-		u.SetAnnotations(ann)
-		if _, err := res.Update(ctx, u, metav1.UpdateOptions{}); err != nil && !apierrors.IsNotFound(err) {
+		if err != nil {
 			return err
 		}
-	}
-	if err := res.Delete(ctx, name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+		if u.GetDeletionTimestamp() != nil {
+			return nil // already going; refs can no longer be added
+		}
+		ann := u.GetAnnotations()
+		for k := range ann {
+			if strings.HasPrefix(k, volumeRefPrefix) {
+				return ErrSnapshotInUse
+			}
+		}
+		if ann[AnnotationDestroyApproved] != "true" {
+			if ann == nil {
+				ann = map[string]string{}
+			}
+			ann[AnnotationDestroyApproved] = "true"
+			u.SetAnnotations(ann)
+			// resourceVersion of the read above: a volume recorded since conflicts
+			if u, err = res.Update(ctx, u, metav1.UpdateOptions{}); err != nil {
+				return err
+			}
+		}
+		// and a volume recorded after the approval changes the resourceVersion
+		uid, rv := u.GetUID(), u.GetResourceVersion()
+		err = res.Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &rv}})
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
 		return err
-	}
-	return nil
+	})
 }
 
 func (c *DynamicClient) VolumesOfSnapshot(ctx context.Context, driver, containerUUID, epoch string) ([]string, error) {
@@ -388,6 +414,9 @@ func (c *DynamicClient) RefSnapshotVolume(ctx context.Context, ns, name, vol str
 			return err
 		}
 		ann := u.GetAnnotations()
+		if add && u.GetDeletionTimestamp() != nil {
+			return ErrSnapshotDeleting
+		}
 		if _, has := ann[k]; has == add {
 			return nil
 		}
