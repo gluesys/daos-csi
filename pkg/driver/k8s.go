@@ -19,8 +19,12 @@ package driver
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -28,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/util/retry"
 )
 
 // The driver reads and writes the operator's CRDs as unstructured objects so
@@ -98,6 +103,8 @@ type SnapshotStatus struct {
 	CreationTime time.Time
 	Reason       string
 	Message      string
+	// Volumes are the read-only volumes recorded on it (RefSnapshotVolume).
+	Volumes []string
 }
 
 // LabelSnapshot marks DaosContainerSnapshots created by this driver (value = snapshot id).
@@ -125,6 +132,25 @@ type ContainerClient interface {
 	DeleteSnapshot(ctx context.Context, ns, name string) error
 	// VolumesOfSnapshot lists the PVs of this driver mounting that snapshot.
 	VolumesOfSnapshot(ctx context.Context, driver, containerUUID, epoch string) ([]string, error)
+	// RefSnapshotVolume records (add) or drops the read-only volume vol on the
+	// snapshot, so the snapshot knows it is in use before the PV exists.
+	RefSnapshotVolume(ctx context.Context, ns, name, vol string, add bool) error
+	// SnapshotOfVolume finds the snapshot read-only volume vol was made from.
+	SnapshotOfVolume(ctx context.Context, vol string) (ns, name string, err error)
+}
+
+// volumeRefPrefix + volume name is the annotation that records a read-only
+// volume on its snapshot (see RefSnapshotVolume).
+const volumeRefPrefix = "csi.daos.gluesys.com/volume."
+
+// volumeRefKey is that annotation for vol; names too long for an annotation
+// key are hashed.
+func volumeRefKey(vol string) string {
+	if len(vol) <= 63-len("volume.") {
+		return volumeRefPrefix + vol
+	}
+	h := sha256.Sum256([]byte(vol))
+	return volumeRefPrefix + "h-" + hex.EncodeToString(h[:16])
 }
 
 // DynamicClient is the real ContainerClient.
@@ -287,6 +313,12 @@ func (c *DynamicClient) GetSnapshot(ctx context.Context, ns, name string) (*Snap
 	st.Epoch, _, _ = unstructured.NestedString(u.Object, "status", "epoch")
 	st.ContainerUUID, _, _ = unstructured.NestedString(u.Object, "status", "containerUUID")
 	st.PoolUUID, _, _ = unstructured.NestedString(u.Object, "status", "poolUUID")
+	for k, v := range u.GetAnnotations() {
+		if strings.HasPrefix(k, volumeRefPrefix) {
+			st.Volumes = append(st.Volumes, v)
+		}
+	}
+	sort.Strings(st.Volumes)
 	if v, _, _ := unstructured.NestedString(u.Object, "status", "creationTime"); v != "" {
 		if t, err := time.Parse(time.RFC3339, v); err == nil {
 			st.CreationTime = t
@@ -342,6 +374,53 @@ func (c *DynamicClient) VolumesOfSnapshot(ctx context.Context, driver, container
 		}
 	}
 	return out, nil
+}
+
+func (c *DynamicClient) RefSnapshotVolume(ctx context.Context, ns, name, vol string, add bool) error {
+	res := c.Dyn.Resource(gvrSnapshot).Namespace(ns)
+	k := volumeRefKey(vol)
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		u, err := res.Get(ctx, name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) && !add {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		ann := u.GetAnnotations()
+		if _, has := ann[k]; has == add {
+			return nil
+		}
+		if add {
+			if ann == nil {
+				ann = map[string]string{}
+			}
+			ann[k] = vol
+		} else {
+			delete(ann, k)
+		}
+		u.SetAnnotations(ann)
+		_, err = res.Update(ctx, u, metav1.UpdateOptions{})
+		return err
+	})
+}
+
+func (c *DynamicClient) SnapshotOfVolume(ctx context.Context, vol string) (string, string, error) {
+	l, err := c.Dyn.Resource(gvrSnapshot).List(ctx, metav1.ListOptions{}) // also snapshots not made through CSI (pre-provisioned contents)
+	if apierrors.IsForbidden(err) || apierrors.IsNotFound(err) {
+		// snapshots not enabled (no RBAC for them, or no CRD): no volume can be from one
+		return "", "", nil
+	}
+	if err != nil {
+		return "", "", err
+	}
+	k := volumeRefKey(vol)
+	for _, u := range l.Items {
+		if _, ok := u.GetAnnotations()[k]; ok {
+			return u.GetNamespace(), u.GetName(), nil
+		}
+	}
+	return "", "", nil
 }
 
 // String is for logs.

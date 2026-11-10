@@ -20,6 +20,7 @@ package driver
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 )
@@ -39,12 +40,14 @@ type fakeCRs struct {
 	// autoSnap makes a snapshot taken on the first Get (the operator answering at once)
 	autoSnap bool
 	snapSeq  int
+	// snapRefs: read-only volume -> snapshot key (RefSnapshotVolume)
+	snapRefs map[string]string
 }
 
 func newFakeCRs() *fakeCRs {
 	return &fakeCRs{pools: map[string]*PoolStatus{"kv": {Exists: true, UUID: "pool-uuid-1", Label: "kv", SystemRef: "daos", FreeBytes: 100 << 30}},
 		containers: map[string]ContainerSpec{}, ready: map[string]bool{}, destroyed: map[string]bool{}, autoReady: true,
-		snapshots: map[string]*SnapshotStatus{}}
+		snapshots: map[string]*SnapshotStatus{}, snapRefs: map[string]string{}}
 }
 
 func key(ns, name string) string { return ns + "/" + name }
@@ -107,6 +110,12 @@ func (f *fakeCRs) GetSnapshot(_ context.Context, ns, name string) (*SnapshotStat
 			s.ContainerUUID, s.PoolUUID = "cont-uuid-"+s.ContainerRef, "pool-uuid-1"
 		}
 		c := *s
+		c.Volumes = nil
+		for vol, k := range f.snapRefs {
+			if k == key(ns, name) {
+				c.Volumes = append(c.Volumes, vol)
+			}
+		}
 		return &c, nil
 	}
 	return &SnapshotStatus{}, nil
@@ -123,6 +132,33 @@ func (f *fakeCRs) VolumesOfSnapshot(_ context.Context, _, _, _ string) ([]string
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.snapVolumes, nil
+}
+
+func (f *fakeCRs) RefSnapshotVolume(_ context.Context, ns, name, vol string, add bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !add {
+		if f.snapRefs[vol] == key(ns, name) {
+			delete(f.snapRefs, vol)
+		}
+		return nil
+	}
+	if _, ok := f.snapshots[key(ns, name)]; !ok {
+		return fmt.Errorf("snapshot %s/%s not found", ns, name)
+	}
+	f.snapRefs[vol] = key(ns, name)
+	return nil
+}
+
+func (f *fakeCRs) SnapshotOfVolume(_ context.Context, vol string) (string, string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	k, ok := f.snapRefs[vol]
+	if !ok {
+		return "", "", nil
+	}
+	i := strings.IndexByte(k, '/')
+	return k[:i], k[i+1:], nil
 }
 
 func (f *fakeCRs) DeleteContainer(_ context.Context, ns, name string, destroy bool) error {

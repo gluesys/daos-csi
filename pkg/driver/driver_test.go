@@ -678,6 +678,31 @@ func TestSnapshotsAndRestores(t *testing.T) {
 	if _, ok := crs.containers[key("daos-csi", "pvc-restore")]; ok {
 		t.Fatal("a read-only restore must not create a container")
 	}
+	if crs.snapRefs["pvc-restore"] != key("daos-csi", "snapshot-1") {
+		t.Fatalf("the read-only volume must be recorded on its snapshot before it is handed out: %v", crs.snapRefs)
+	}
+	if r, err := d.ValidateVolumeCapabilities(ctx, &csi.ValidateVolumeCapabilitiesRequest{VolumeId: "pvc-restore", VolumeCapabilities: []*csi.VolumeCapability{rox()}}); err != nil || r.GetConfirmed() == nil {
+		t.Fatalf("a read-only restore has no container but is a volume: %v %v", r, err)
+	}
+	if _, err := d.CreateVolume(ctx, &csi.CreateVolumeRequest{Name: "pvc-restore", VolumeCapabilities: []*csi.VolumeCapability{rox()}, VolumeContentSource: src}); err != nil {
+		t.Fatalf("a retry of the same restore is idempotent: %v", err)
+	}
+	crs.autoSnap = true
+	if _, err := d.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{Name: "snapshot-2", SourceVolumeId: "pvc-src"}); err != nil {
+		t.Fatal(err)
+	}
+	crs.autoSnap = false
+	src2 := &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Snapshot{Snapshot: &csi.VolumeContentSource_SnapshotSource{SnapshotId: "snapshot-2"}}}
+	if _, err := d.CreateVolume(ctx, &csi.CreateVolumeRequest{Name: "pvc-restore", VolumeCapabilities: []*csi.VolumeCapability{rox()}, VolumeContentSource: src2}); status.Code(err) != codes.AlreadyExists {
+		t.Fatalf("the same volume name from another snapshot must be AlreadyExists: %v", err)
+	}
+	crs.snapshots[key("daos-csi", "snapshot-2")].ContainerUUID = "cont-uuid-earlier"
+	if _, err := d.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{Name: "snapshot-2", SourceVolumeId: "pvc-src"}); status.Code(err) != codes.AlreadyExists {
+		t.Fatalf("a snapshot of an earlier container of the same name is not this volume's: %v", err)
+	}
+	if _, err := d.DeleteSnapshot(ctx, &csi.DeleteSnapshotRequest{SnapshotId: "snapshot-1"}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("a recorded read-only volume holds the snapshot even before its PV exists: %v", err)
+	}
 
 	crs.snapVolumes = []string{"pvc-restore"}
 	if _, err := d.DeleteSnapshot(ctx, &csi.DeleteSnapshotRequest{SnapshotId: "snapshot-1"}); status.Code(err) != codes.FailedPrecondition {
@@ -690,10 +715,41 @@ func TestSnapshotsAndRestores(t *testing.T) {
 	if crs.destroyed[key("daos-csi", "pvc-src")] {
 		t.Fatal("deleting the restored volume must not touch the source container")
 	}
+	if _, ok := crs.snapRefs["pvc-restore"]; ok {
+		t.Fatal("deleting the read-only volume must release its snapshot")
+	}
 	if _, err := d.DeleteSnapshot(ctx, &csi.DeleteSnapshotRequest{SnapshotId: "snapshot-1"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := crs.snapshots[key("daos-csi", "snapshot-1")]; ok {
 		t.Fatal("DeleteSnapshot must delete the DaosContainerSnapshot")
+	}
+}
+
+func TestVolumesOutsideTheDriverNamespaceCarryIt(t *testing.T) {
+	ctx := context.Background()
+	crs := newFakeCRs()
+	crs.autoSnap = true
+	d := newTestDriver(t, crs, newFakeFuse(), newFakeMounts())
+	v, err := d.CreateVolume(ctx, &csi.CreateVolumeRequest{Name: "pvc-team", VolumeCapabilities: []*csi.VolumeCapability{rwx()},
+		Parameters: map[string]string{ParamPool: "kv", ParamNamespace: "team"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.GetVolume().GetVolumeId() != "team/pvc-team" {
+		t.Fatalf("the id must say the namespace: %q", v.GetVolume().GetVolumeId())
+	}
+	sn, err := d.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{Name: "snap-team", SourceVolumeId: v.GetVolume().GetVolumeId()})
+	if err != nil || sn.GetSnapshot().GetSnapshotId() != "team/snap-team" {
+		t.Fatalf("a snapshot of it is found in its namespace: %v %v", sn, err)
+	}
+	if strings.Contains(strings.TrimPrefix(d.stagePath("team/pvc-team"), d.cfg.StagingDir), "team/") || strings.Contains(filepath.Base(d.statePath("team/pvc-team")), "/") {
+		t.Fatalf("node paths must stay one element: %s %s", d.stagePath("team/pvc-team"), d.statePath("team/pvc-team"))
+	}
+	if _, err := d.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: "team/pvc-team"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := crs.containers[key("team", "pvc-team")]; ok {
+		t.Fatal("DeleteVolume must find the container in its namespace")
 	}
 }
