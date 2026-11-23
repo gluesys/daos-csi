@@ -90,6 +90,11 @@ NodeStageVolume 1.06s(dfuse over ofi+verbs) → Publish → 쓰기·읽기 → U
   이 스위치가 없으면 주석은 읽지도 않는다.
 - 소유자를 바꾸려면 dfuse 가 `--multi-user` 로 떠야 한다(노드 플러그인 `--dfuse-args=--multi-user`). 그렇지 않으면 스테이지가
   그 이유와 함께 실패한다. `--multi-user` 는 계정 UID 파드가 dfuse 마운트에 접근하는 데에도 필요하다.
+- 소유자와 권한 검사는 **숫자 UID·GID** 로만 한다(dfuse 가 항목마다 숫자로 저장하고 커널이 호출 프로세스의 숫자 ID 로 검사, NFS
+  AUTH_SYS 와 같다). 드라이버는 이름을 풀지 않으므로 LDAP·SSSD 연동이 필요 없다. 대신 노드 간에 공유하는 PVC(RWX)는 **같은 사용자가
+  어느 노드에서든 같은 숫자 UID·GID 로 돌아야** 한다(파드 `runAsUser`·`runAsGroup`, 보조 그룹은 `supplementalGroups`·`fsGroup`).
+  계정 이름과 UID 의 대응은 클러스터 계정 체계의 몫이다. 사용자 파드가 dfuse 를 거치지 않고 DAOS 에 직접 붙는 경우(libdfs·인터셉션)는
+  daos_agent 가 UID 를 ACL 이름으로 풀어야 하므로 agent `credential_config.client_user_map` 이 필요하다(daos-operator#40).
 
 ## 알려진 제한 (Phase 2)
 - 노드 플러그인 재시작·업그레이드 중 그 노드의 DAOS PV I/O 가 끊긴다(FUSE). 상태 파일로 드라이버 쪽 dfuse 마운트는 다시 띄우지만,
