@@ -85,6 +85,10 @@ NodeStageVolume 1.06s(dfuse over ofi+verbs) → Publish → 쓰기·읽기 → U
 - StorageClass `rootUID`·`rootGID`(숫자)·`rootMode`(8진수)를 주면, 노드 플러그인이 `NodeStageVolume` 에서 dfuse 마운트의 루트에
   그 소유자와 권한을 건다. **루트가 아직 `root:root` 일 때만** 바꾼다 — 나중에 누가 바꾼 소유자를 되돌리지 않고, 스냅샷에서 복원한
   볼륨은 복사된 소유자를 그대로 둔다. 읽기 전용 스테이지와 스냅샷 보기는 건드리지 않는다.
+- 진행 상태는 볼륨 루트의 xattr `user.gluesys.csi.root-owner` 에 남긴다(`pending` → `done`). 한 노드에서 chown·chmod 가
+  중간에 실패하면 `pending` 이 남아, 그 볼륨을 붙이는 다음 스테이지(어느 노드든)가 마저 끝낸다. `done` 인 루트는 다시 건드리지
+  않으므로 사용자가 나중에 바꾼 권한(sticky bit 등)이 유지된다. 표시가 없는데 이미 소유자가 있는 루트(이 기능 전의 볼륨)도
+  그대로 둔다.
 - `rootOwnerFromPVC: "true"` 면 PVC 주석 `csi.daos.gluesys.com/root-uid`·`root-gid`·`root-mode` 가 StorageClass 값보다 우선한다
   (사용자마다 UID 가 다른 공용 StorageClass). csi-provisioner `--extra-create-metadata` 가 필요하다(배포본에 켜져 있다).
   이 스위치가 없으면 주석은 읽지도 않는다.

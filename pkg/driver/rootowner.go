@@ -19,6 +19,7 @@ package driver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -156,65 +157,84 @@ func (d *Driver) pvcAnnotations(ctx context.Context, p map[string]string) func()
 	}
 }
 
-// applyRootOwner sets the owner and mode of the mounted volume root while it
-// still belongs to root:root.
+// rootOwnerXattr records on the volume root how far the driver got in setting
+// its owner: "pending" from before the first change until the last one landed,
+// then "done". It lives in the volume, so every node staging the volume sees
+// the same state. ("user.daos" is reserved by dfuse.)
+const rootOwnerXattr = "user.gluesys.csi.root-owner"
+
+// applyRootOwner sets the owner and mode of the mounted volume root once.
+//
+//   - marker "done": set before, never touched again, so a later change by a
+//     user (sticky bit, another owner) stays.
+//   - marker "pending": a stage here or on another node started and did not
+//     finish (a chmod or chown failed): apply the values again and finish.
+//   - no marker: a new volume while the root is still root:root; a root owned
+//     by anyone else (a volume from before the marker, a restored copy) is
+//     left alone.
+//
+// Every node writes the same values from the same volume context, so two
+// nodes staging one RWX volume at once end in the same state.
 func (d *Driver) applyRootOwner(id, mnt string, o rootOwner) error {
 	if o.empty() {
 		return nil
 	}
-	fi, err := d.stat(mnt)
-	if err != nil {
-		return status.Errorf(codes.Internal, "stat volume root %s: %v", mnt, err)
+	mark, err := d.getxattr(mnt, rootOwnerXattr)
+	if err != nil && !errors.Is(err, syscall.ENODATA) {
+		return status.Errorf(codes.Internal, "read %s on volume root %s: %v (dfuse needs --multi-user and xattr support)", rootOwnerXattr, mnt, err)
 	}
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok {
-		return status.Errorf(codes.Internal, "stat volume root %s: no owner information", mnt)
+	switch mark {
+	case "done":
+		return nil
+	case "pending":
+		klog.InfoS("resuming volume root owner", "volume", id)
+	default:
+		fi, err := d.stat(mnt)
+		if err != nil {
+			return status.Errorf(codes.Internal, "stat volume root %s: %v", mnt, err)
+		}
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		if !ok {
+			return status.Errorf(codes.Internal, "stat volume root %s: no owner information", mnt)
+		}
+		if st.Uid != 0 || st.Gid != 0 {
+			return nil // set before, by someone else: leave it
+		}
+		if err := d.setxattr(mnt, rootOwnerXattr, "pending"); err != nil {
+			return status.Errorf(codes.Internal, "mark volume root %s: %v", mnt, err)
+		}
 	}
 	want := os.FileMode(o.Mode&0o777) | modeBits(o.Mode)
-	setID := os.ModeSetuid | os.ModeSetgid | os.ModeSticky
-	if st.Uid != 0 || st.Gid != 0 {
-		// Set before, by us or by someone else: leave it -- except the one state
-		// this function can leave behind: our owner and permission bits with the
-		// set-id bits the chown below dropped and a failed chmod did not restore.
-		if o.Mode >= 0 && o.ownedBy(st) && fi.Mode().Perm() == want.Perm() && fi.Mode()&setID != want&setID {
-			if err := d.chmod(mnt, want); err != nil {
-				return status.Errorf(codes.Internal, "chmod volume root %s to %04o: %v", mnt, o.Mode, err)
-			}
-		}
-		return nil
-	}
-	// The mode goes first, while the root still belongs to root:root: until the
-	// chown lands, every node that stages this volume sees root:root and applies
-	// the same values, so a failure on one node leaves nothing another node would
-	// take as done. Nothing is rolled back.
-	if o.Mode >= 0 {
-		if err := d.chmod(mnt, want); err != nil {
-			return status.Errorf(codes.Internal, "chmod volume root %s to %04o: %v", mnt, o.Mode, err)
-		}
-	}
 	if o.UID >= 0 || o.GID >= 0 {
 		if err := d.chown(mnt, int(o.UID), int(o.GID)); err != nil {
 			return status.Errorf(codes.Internal, "chown volume root %s to %d:%d: %v (dfuse needs --multi-user to change owners)", mnt, o.UID, o.GID, err)
 		}
-		// a chown may clear the set-id bits the mode asks for
-		if o.Mode >= 0 && want&setID != 0 {
-			if fi, err := d.stat(mnt); err != nil || fi.Mode()&setID != want&setID {
-				if err := d.chmod(mnt, want); err != nil {
-					return status.Errorf(codes.Internal, "chmod volume root %s to %04o after chown: %v", mnt, o.Mode, err)
-				}
-			}
+	}
+	if o.Mode >= 0 {
+		// after chown: chown clears set-id bits the mode may ask for
+		if err := d.chmod(mnt, want); err != nil {
+			return status.Errorf(codes.Internal, "chmod volume root %s to %04o: %v", mnt, o.Mode, err)
 		}
+	}
+	if err := d.setxattr(mnt, rootOwnerXattr, "done"); err != nil {
+		return status.Errorf(codes.Internal, "mark volume root %s done: %v", mnt, err)
 	}
 	klog.InfoS("set volume root owner", "volume", id, "uid", o.UID, "gid", o.GID, "mode", fmt.Sprintf("%04o", o.Mode))
 	return nil
 }
 
-// ownedBy reports whether the root has exactly the owner this would set.
-func (o rootOwner) ownedBy(st *syscall.Stat_t) bool {
-	if o.UID < 0 && o.GID < 0 {
-		return false
+// getXattr reads a small string xattr.
+func getXattr(path, name string) (string, error) {
+	buf := make([]byte, 64)
+	n, err := syscall.Getxattr(path, name, buf)
+	if err != nil {
+		return "", err
 	}
-	return (o.UID < 0 || uint32(o.UID) == st.Uid) && (o.GID < 0 || uint32(o.GID) == st.Gid)
+	return string(buf[:n]), nil
+}
+
+func setXattr(path, name, value string) error {
+	return syscall.Setxattr(path, name, []byte(value), 0)
 }
 
 // modeBits maps the set-id and sticky bits of a numeric mode to os.FileMode.
