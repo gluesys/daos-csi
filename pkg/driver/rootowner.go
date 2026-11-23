@@ -216,6 +216,13 @@ func (d *Driver) applyRootOwner(id, mnt string, o rootOwner) error {
 		}
 	}
 	want := os.FileMode(o.Mode&0o777) | modeBits(o.Mode)
+	// Look again right before changing anything: a node that read "pending"
+	// and then stalled must not undo what another node finished (and a pod may
+	// already have changed) in the meantime. This narrows that window to the
+	// two syscalls below; closing it would need a lock across nodes.
+	if again, err := d.getxattr(mnt, rootOwnerXattr); err == nil && again == "done" {
+		return nil
+	}
 	if o.UID >= 0 || o.GID >= 0 {
 		if err := d.chown(mnt, int(o.UID), int(o.GID)); err != nil {
 			return status.Errorf(codes.Internal, "chown volume root %s to %d:%d: %v (dfuse needs --multi-user to change owners)", mnt, o.UID, o.GID, err)

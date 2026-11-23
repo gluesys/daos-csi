@@ -322,6 +322,24 @@ func TestNodeStageSetsRootOwnerOnce(t *testing.T) {
 		t.Fatalf("late node: %v, chmods %d->%d, mark %q", err, n, root.chmods, root.mark)
 	}
 
+	// a node that read "pending" and stalled while another node finished (and a
+	// user added the sticky bit) looks again before changing anything
+	root = &sharedRoot{st: ownedStat{uid: 1001, gid: 100, mode: 0o777 | os.ModeSticky}, mark: "pending"}
+	late := node(root)
+	get := late.getxattr
+	reads := 0
+	late.getxattr = func(p, n string) (string, error) {
+		reads++
+		if reads == 2 {
+			root.mark = "done" // the other node finished between our two reads
+		}
+		return get(p, n)
+	}
+	n = root.chmods
+	if _, err := late.NodeStageVolume(ctx, stageReq(world, rwx())); err != nil || root.chmods != n || root.st.mode != 0o777|os.ModeSticky {
+		t.Fatalf("stalled node: %v, chmods %d->%d, mode %v", err, n, root.chmods, root.st.mode)
+	}
+
 	// an owned root with no marker (a volume from before the marker, someone
 	// else's owner) is left alone
 	root = &sharedRoot{st: ownedStat{uid: 1001, gid: 100, mode: 0o700}}
