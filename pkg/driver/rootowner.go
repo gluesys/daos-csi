@@ -200,8 +200,19 @@ func (d *Driver) applyRootOwner(id, mnt string, o rootOwner) error {
 		if st.Uid != 0 || st.Gid != 0 {
 			return nil // set before, by someone else: leave it
 		}
-		if err := d.setxattr(mnt, rootOwnerXattr, "pending"); err != nil {
-			return status.Errorf(codes.Internal, "mark volume root %s: %v", mnt, err)
+		// XATTR_CREATE is a conditional insert in DFS: if another node marked the
+		// root since we read it, this fails and we go by its marker instead, so
+		// a finished root is never turned back into pending
+		if err := d.setxattr(mnt, rootOwnerXattr, "pending", xattrCreate); err != nil {
+			if !errors.Is(err, syscall.EEXIST) {
+				return status.Errorf(codes.Internal, "mark volume root %s: %v", mnt, err)
+			}
+			if mark, err = d.getxattr(mnt, rootOwnerXattr); err != nil {
+				return status.Errorf(codes.Internal, "read %s on volume root %s: %v", rootOwnerXattr, mnt, err)
+			}
+			if mark == "done" {
+				return nil
+			}
 		}
 	}
 	want := os.FileMode(o.Mode&0o777) | modeBits(o.Mode)
@@ -216,7 +227,7 @@ func (d *Driver) applyRootOwner(id, mnt string, o rootOwner) error {
 			return status.Errorf(codes.Internal, "chmod volume root %s to %04o: %v", mnt, o.Mode, err)
 		}
 	}
-	if err := d.setxattr(mnt, rootOwnerXattr, "done"); err != nil {
+	if err := d.setxattr(mnt, rootOwnerXattr, "done", 0); err != nil {
 		return status.Errorf(codes.Internal, "mark volume root %s done: %v", mnt, err)
 	}
 	klog.InfoS("set volume root owner", "volume", id, "uid", o.UID, "gid", o.GID, "mode", fmt.Sprintf("%04o", o.Mode))
@@ -233,8 +244,11 @@ func getXattr(path, name string) (string, error) {
 	return string(buf[:n]), nil
 }
 
-func setXattr(path, name, value string) error {
-	return syscall.Setxattr(path, name, []byte(value), 0)
+// xattrCreate is XATTR_CREATE from <sys/xattr.h>: fail with EEXIST if the name is set.
+const xattrCreate = 0x1
+
+func setXattr(path, name, value string, flags int) error {
+	return syscall.Setxattr(path, name, []byte(value), flags)
 }
 
 // modeBits maps the set-id and sticky bits of a numeric mode to os.FileMode.

@@ -128,7 +128,13 @@ func withRoot(d *Driver, uid, gid uint32, calls *rootCalls, chownErr error) {
 		}
 		return "", syscall.ENODATA
 	}
-	d.setxattr = func(_, n, v string) error { xattrs[n] = v; return nil }
+	d.setxattr = func(_, n, v string, flags int) error {
+		if _, ok := xattrs[n]; ok && flags == xattrCreate {
+			return syscall.EEXIST
+		}
+		xattrs[n] = v
+		return nil
+	}
 	d.stat = func(string) (os.FileInfo, error) { return ownedStat{uid: uid, gid: gid}, nil }
 	d.chown = func(_ string, u, g int) error {
 		if chownErr != nil {
@@ -222,18 +228,26 @@ func TestNodeStageSetsRootOwnerOnce(t *testing.T) {
 		failChmods int
 		chmods     int
 		failMark   bool
+		staleRead  int // getxattr calls that still answer "no marker"
 	}
 	attach := func(d *Driver, r *sharedRoot) {
 		d.stat = func(string) (os.FileInfo, error) { return r.st, nil }
 		d.getxattr = func(_, n string) (string, error) {
+			if r.staleRead > 0 {
+				r.staleRead--
+				return "", syscall.ENODATA
+			}
 			if n != rootOwnerXattr || r.mark == "" {
 				return "", syscall.ENODATA
 			}
 			return r.mark, nil
 		}
-		d.setxattr = func(_, n, v string) error {
+		d.setxattr = func(_, n, v string, flags int) error {
 			if r.failMark {
 				return errors.New("operation not supported")
+			}
+			if flags == xattrCreate && r.mark != "" {
+				return syscall.EEXIST
 			}
 			r.mark = v
 			return nil
@@ -293,6 +307,19 @@ func TestNodeStageSetsRootOwnerOnce(t *testing.T) {
 	n = root.chmods
 	if _, err := node(root).NodeStageVolume(ctx, stageReq(world, rwx())); err != nil || root.chmods != n || root.st.mode != 0o777|os.ModeSticky {
 		t.Fatalf("second node changed a finished root: %v, chmods %d->%d, mode %v", err, n, root.chmods, root.st.mode)
+	}
+
+	// a node that read "no marker, root:root" just before another node finished
+	// (and a user then added the sticky bit) loses the create race and leaves it
+	root = &sharedRoot{st: ownedStat{mode: 0o755}}
+	if _, err := node(root).NodeStageVolume(ctx, stageReq(world, rwx())); err != nil {
+		t.Fatal(err)
+	}
+	root.st = ownedStat{mode: 0o777 | os.ModeSticky} // the stale view: stat still says root:root
+	root.staleRead = 1
+	n = root.chmods
+	if _, err := node(root).NodeStageVolume(ctx, stageReq(world, rwx())); err != nil || root.chmods != n || root.mark != "done" {
+		t.Fatalf("late node: %v, chmods %d->%d, mark %q", err, n, root.chmods, root.mark)
 	}
 
 	// an owned root with no marker (a volume from before the marker, someone

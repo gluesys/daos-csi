@@ -88,7 +88,7 @@ type Driver struct {
 	// getxattr and setxattr keep the root-owner progress marker (rootowner.go);
 	// replaced in tests.
 	getxattr func(path, name string) (string, error)
-	setxattr func(path, name, value string) error
+	setxattr func(path, name, value string, flags int) error
 	// mountinfo is /proc/self/mountinfo, replaced in tests.
 	mountinfo string
 	// recovery retries: a dfuse that fails to come back at startup (the agent
