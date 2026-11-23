@@ -228,8 +228,18 @@ func (d *Driver) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRe
 	if src.SnapEpoch != "" && !readOnlyCapability(req.GetVolumeCapability()) {
 		return nil, status.Errorf(codes.InvalidArgument, "volume %s is snapshot %s of a container and can only be used read-only", id, src.SnapEpoch)
 	}
+	owner, err := rootOwnerOf(vc)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
 	if err := d.cfg.Fuse.Start(ctx, src, mnt); err != nil {
 		return nil, status.Errorf(codes.Internal, "dfuse %s at %s: %v", src, mnt, err)
+	}
+	// a read-only stage cannot write the owner, and a snapshot view has the one it was taken with
+	if src.SnapEpoch == "" && !readOnlyCapability(req.GetVolumeCapability()) {
+		if err := d.applyRootOwner(id, mnt, owner); err != nil {
+			return nil, err
+		}
 	}
 	if err := d.saveState(volumeState{VolumeID: id, Pool: pool, Container: cont, SnapEpoch: src.SnapEpoch, Mount: mnt,
 		StagingTarget: req.GetStagingTargetPath()}); err != nil {
