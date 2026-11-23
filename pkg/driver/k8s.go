@@ -45,6 +45,7 @@ var (
 	gvrPool      = schema.GroupVersionResource{Group: "daos.gluesys.com", Version: "v1alpha1", Resource: "daospools"}
 	gvrSnapshot  = schema.GroupVersionResource{Group: "daos.gluesys.com", Version: "v1alpha1", Resource: "daoscontainersnapshots"}
 	gvrPV        = schema.GroupVersionResource{Version: "v1", Resource: "persistentvolumes"}
+	gvrPVC       = schema.GroupVersionResource{Version: "v1", Resource: "persistentvolumeclaims"}
 )
 
 const (
@@ -156,6 +157,8 @@ type ContainerClient interface {
 	RefSnapshotVolume(ctx context.Context, ns, name, vol string, add bool) error
 	// SnapshotOfVolume finds the snapshot read-only volume vol was made from.
 	SnapshotOfVolume(ctx context.Context, vol string) (ns, name string, err error)
+	// PVCAnnotations returns the annotations of PVC ns/name (volume root owner).
+	PVCAnnotations(ctx context.Context, ns, name string) (map[string]string, error)
 }
 
 // ErrSnapshotInUse: DeleteSnapshot found a read-only volume recorded on the snapshot.
@@ -232,6 +235,14 @@ func (c *DynamicClient) CreateContainer(ctx context.Context, s ContainerSpec) er
 		return nil
 	}
 	return err
+}
+
+func (c *DynamicClient) PVCAnnotations(ctx context.Context, ns, name string) (map[string]string, error) {
+	u, err := c.Dyn.Resource(gvrPVC).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return nil, err
+	}
+	return u.GetAnnotations(), nil
 }
 
 func (c *DynamicClient) GetContainer(ctx context.Context, ns, name string) (*ContainerStatus, error) {

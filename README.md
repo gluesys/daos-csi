@@ -80,7 +80,30 @@ NodeStageVolume 1.06s(dfuse over ofi+verbs) → Publish → 쓰기·읽기 → U
   다시 묻는다), `ApplyFailed` 면 오류, 상류판(`SpaceLimit=Unsupported`)이면 기다리지 않는다. 노드 단계는 없다(dfuse 는 크기 조정이 없다). 스냅샷 읽기 전용 볼륨은 컨테이너가 없어 늘릴 수 없다(NotFound).
   `deploy/controller.yaml` 의 `csi-resizer` 사이드카와 StorageClass `allowVolumeExpansion: true` 가 필요하다.
 
+## 볼륨 루트 소유자 (rootUID·rootGID·rootMode)
+- 새 컨테이너의 루트 디렉터리는 `root:root 0755` 다. 계정 UID 로 도는 파드는 읽기만 되고 쓰지 못한다.
+- StorageClass `rootUID`·`rootGID`(숫자)·`rootMode`(8진수)를 주면, 노드 플러그인이 `NodeStageVolume` 에서 dfuse 마운트의 루트에
+  그 소유자와 권한을 건다. **루트가 아직 `root:root` 일 때만** 바꾼다 — 나중에 누가 바꾼 소유자를 되돌리지 않고, 스냅샷에서 복원한
+  볼륨은 복사된 소유자를 그대로 둔다. 읽기 전용 스테이지와 스냅샷 보기는 건드리지 않는다.
+- 진행 상태는 볼륨 루트의 xattr `user.gluesys.csi.root-owner` 에 남긴다(`pending` → `done`). 한 노드에서 chown·chmod 가
+  중간에 실패하면 `pending` 이 남아, 그 볼륨을 붙이는 다음 스테이지(어느 노드든)가 마저 끝낸다. `done` 인 루트는 다시 건드리지
+  않으므로 사용자가 나중에 바꾼 권한(sticky bit 등)이 유지된다. 표시가 없는데 이미 소유자가 있는 루트(이 기능 전의 볼륨)도
+  그대로 둔다.
+- `rootOwnerFromPVC: "true"` 면 PVC 주석 `csi.daos.gluesys.com/root-uid`·`root-gid`·`root-mode` 가 StorageClass 값보다 우선한다
+  (사용자마다 UID 가 다른 공용 StorageClass). csi-provisioner `--extra-create-metadata` 가 필요하다(배포본에 켜져 있다).
+  이 스위치가 없으면 주석은 읽지도 않는다.
+- 소유자를 바꾸려면 dfuse 가 `--multi-user` 로 떠야 한다(노드 플러그인 `--dfuse-args=--multi-user`). 그렇지 않으면 스테이지가
+  그 이유와 함께 실패한다. `--multi-user` 는 계정 UID 파드가 dfuse 마운트에 접근하는 데에도 필요하다.
+- 소유자와 권한 검사는 **숫자 UID·GID** 로만 한다(dfuse 가 항목마다 숫자로 저장하고 커널이 호출 프로세스의 숫자 ID 로 검사, NFS
+  AUTH_SYS 와 같다). 드라이버는 이름을 풀지 않으므로 LDAP·SSSD 연동이 필요 없다. 대신 노드 간에 공유하는 PVC(RWX)는 **같은 사용자가
+  어느 노드에서든 같은 숫자 UID·GID 로 돌아야** 한다(파드 `runAsUser`·`runAsGroup`, 보조 그룹은 `supplementalGroups`·`fsGroup`).
+  계정 이름과 UID 의 대응은 클러스터 계정 체계의 몫이다. 사용자 파드가 dfuse 를 거치지 않고 DAOS 에 직접 붙는 경우(libdfs·인터셉션)는
+  daos_agent 가 UID 를 ACL 이름으로 풀어야 하므로 agent `credential_config.client_user_map` 이 필요하다(daos-operator#40).
+
 ## 알려진 제한 (Phase 2)
-- 노드 플러그인 재시작·업그레이드 중 그 노드의 DAOS PV I/O 가 끊긴다(FUSE). 상태 파일로 자동 재마운트한다.
+- 노드 플러그인 재시작·업그레이드 중 그 노드의 DAOS PV I/O 가 끊긴다(FUSE). 상태 파일로 드라이버 쪽 dfuse 마운트는 다시 띄우지만,
+  **이미 실행 중인 파드 안의 마운트는 돌아오지 않는다**(파드에 묶인 bind 가 죽은 FUSE 를 가리킨다). 그 노드의 DAOS PV 파드를 다시
+  만들어야 한다. 계획된 업그레이드는 DaemonSet `OnDelete` 로 노드마다 파드를 비운 뒤 노드 플러그인을 지운다. 근본 해결은 볼륨별 마운트
+  파드 분리(ADR-csi-001 재검토 조건).
 - 상류 DAOS 2.8 에서는 용량이 컨테이너가 아니라 풀에서 강제된다(확장판은 `spaceLimit`). `CreateVolume` 은 풀 free 보다 큰 요청만 거부한다.
 - 노드 플러그인은 hostNetwork·privileged·`/dev` 마운트(fabric, FUSE). RDMA 디바이스 플러그인 전환은 operator 와 함께.

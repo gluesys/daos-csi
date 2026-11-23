@@ -168,6 +168,10 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 		rf := int32(n)
 		spec.RedundancyFac = &rf
 	}
+	owner, err := rootOwnerFrom(p, d.pvcAnnotations(ctx, p))
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
 	for k, v := range p {
 		if strings.HasPrefix(k, "property.") {
 			if spec.Properties == nil {
@@ -233,14 +237,20 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 	if ns != d.cfg.Namespace {
 		id = ns + "/" + name
 	}
+	vc := map[string]string{
+		ctxPool: pool.Label, ctxContainer: spec.Label, ctxPoolUUID: pool.UUID, ctxContUUID: st.UUID,
+		ctxNamespace: ns, ctxCRName: name, ParamDestroyOnDele: destroyOnDelete(p),
+	}
+	// a copy of a snapshot keeps the owner and mode it was taken with; its root
+	// may well be root:root, so the StorageClass values must not reach the node
+	if restoreFrom == "" {
+		owner.context(vc)
+	}
 	return &csi.CreateVolumeResponse{Volume: &csi.Volume{
 		VolumeId:      id,
 		CapacityBytes: req.GetCapacityRange().GetRequiredBytes(),
 		ContentSource: req.GetVolumeContentSource(),
-		VolumeContext: map[string]string{
-			ctxPool: pool.Label, ctxContainer: spec.Label, ctxPoolUUID: pool.UUID, ctxContUUID: st.UUID,
-			ctxNamespace: ns, ctxCRName: name, ParamDestroyOnDele: destroyOnDelete(p),
-		},
+		VolumeContext: vc,
 	}}, nil
 }
 

@@ -45,12 +45,14 @@ type fakeCRs struct {
 	// limitReason, when set, is the SpaceLimit condition the operator reports
 	// and holds the limit unapplied ("" = applied at once)
 	limitReason string
+	// pvcAnnotations: ns/name -> annotations (PVCAnnotations)
+	pvcAnnotations map[string]map[string]string
 }
 
 func newFakeCRs() *fakeCRs {
 	return &fakeCRs{pools: map[string]*PoolStatus{"kv": {Exists: true, UUID: "pool-uuid-1", Label: "kv", SystemRef: "daos", FreeBytes: 100 << 30}},
 		containers: map[string]ContainerSpec{}, ready: map[string]bool{}, destroyed: map[string]bool{}, autoReady: true,
-		snapshots: map[string]*SnapshotStatus{}, snapRefs: map[string]string{}}
+		snapshots: map[string]*SnapshotStatus{}, snapRefs: map[string]string{}, pvcAnnotations: map[string]map[string]string{}}
 }
 
 func key(ns, name string) string { return ns + "/" + name }
@@ -186,6 +188,16 @@ func (f *fakeCRs) SnapshotOfVolume(_ context.Context, vol string) (string, strin
 	}
 	i := strings.IndexByte(k, '/')
 	return k[:i], k[i+1:], nil
+}
+
+func (f *fakeCRs) PVCAnnotations(_ context.Context, ns, name string) (map[string]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	a, ok := f.pvcAnnotations[key(ns, name)]
+	if !ok {
+		return nil, fmt.Errorf("persistentvolumeclaims %q not found", name)
+	}
+	return a, nil
 }
 
 func (f *fakeCRs) DeleteContainer(_ context.Context, ns, name string, destroy bool) error {

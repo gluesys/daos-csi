@@ -82,6 +82,13 @@ type Driver struct {
 	// stat is os.Stat, replaced in tests to produce the errors a dead FUSE
 	// mount returns.
 	stat func(string) (os.FileInfo, error)
+	// chown and chmod set the volume root owner (rootowner.go); replaced in tests.
+	chown func(string, int, int) error
+	chmod func(string, os.FileMode) error
+	// getxattr and setxattr keep the root-owner progress marker (rootowner.go);
+	// replaced in tests.
+	getxattr func(path, name string) (string, error)
+	setxattr func(path, name, value string, flags int) error
 	// mountinfo is /proc/self/mountinfo, replaced in tests.
 	mountinfo string
 	// recovery retries: a dfuse that fails to come back at startup (the agent
@@ -119,7 +126,7 @@ func New(cfg Config) (*Driver, error) {
 	if cfg.KubeletDir == "" {
 		cfg.KubeletDir = "/var/lib/kubelet"
 	}
-	return &Driver{cfg: cfg, stat: os.Stat, mountinfo: "/proc/self/mountinfo",
+	return &Driver{cfg: cfg, stat: os.Stat, chown: os.Chown, chmod: os.Chmod, getxattr: getXattr, setxattr: setXattr, mountinfo: "/proc/self/mountinfo",
 		recoveryRetries: 10, recoveryInterval: 30 * time.Second}, nil
 }
 

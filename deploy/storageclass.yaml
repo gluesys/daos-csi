@@ -21,3 +21,7 @@ parameters:
   # namespace: daos-system       # where DaosContainer CRs go (default: controller --namespace)
   # destroyOnDelete: "false"     # keep the DAOS container when the PV is deleted
   # spaceLimit: "false"          # do not cap the container at the PVC size (default caps it; extended edition of DAOS only)
+  # rootUID: "1001"              # owner of the volume root (numeric); needs dfuse --multi-user on the node plugin
+  # rootGID: "1001"
+  # rootMode: "0770"             # octal
+  # rootOwnerFromPVC: "true"     # let PVC annotations csi.daos.gluesys.com/root-uid, root-gid, root-mode set them
