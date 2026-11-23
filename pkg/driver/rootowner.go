@@ -181,7 +181,16 @@ func (d *Driver) applyRootOwner(id, mnt string, o rootOwner) error {
 	if o.Mode >= 0 {
 		// after chown: chown clears set-id bits the mode may ask for
 		if err := d.chmod(mnt, os.FileMode(o.Mode&0o777)|modeBits(o.Mode)); err != nil {
-			return status.Errorf(codes.Internal, "chmod volume root %s to %04o: %v", mnt, o.Mode, err)
+			// An owned root is never touched again, so a root left with the new
+			// owner and the old mode would stay that way. Give it back to root:root
+			// and the retry starts over.
+			undo := ""
+			if o.UID >= 0 || o.GID >= 0 {
+				if uerr := d.chown(mnt, 0, 0); uerr != nil {
+					undo = fmt.Sprintf("; restoring root:root also failed (%v), set the mode by hand", uerr)
+				}
+			}
+			return status.Errorf(codes.Internal, "chmod volume root %s to %04o: %v%s", mnt, o.Mode, err, undo)
 		}
 	}
 	klog.InfoS("set volume root owner", "volume", id, "uid", o.UID, "gid", o.GID, "mode", fmt.Sprintf("%04o", o.Mode))

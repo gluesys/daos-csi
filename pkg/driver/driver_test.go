@@ -641,9 +641,15 @@ func TestSnapshotsAndRestores(t *testing.T) {
 	src := &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Snapshot{Snapshot: &csi.VolumeContentSource_SnapshotSource{SnapshotId: "snapshot-1"}}}
 	// writable: a new container that daos-operator fills with a copy of the snapshot
 	w, err := d.CreateVolume(ctx, &csi.CreateVolumeRequest{Name: "pvc-copy", VolumeCapabilities: []*csi.VolumeCapability{rwx()},
-		Parameters: map[string]string{ParamPool: "kv"}, VolumeContentSource: src})
+		Parameters: map[string]string{ParamPool: "kv", ParamRootUID: "1001", ParamRootMode: "0770"}, VolumeContentSource: src})
 	if err != nil {
 		t.Fatal(err)
+	}
+	// the copy keeps the owner and mode the snapshot has, even a root:root one
+	for _, k := range []string{ParamRootUID, ParamRootGID, ParamRootMode} {
+		if v, ok := w.GetVolume().GetVolumeContext()[k]; ok {
+			t.Fatalf("a writable restore must not carry %s=%q to the node", k, v)
+		}
 	}
 	if got := crs.containers[key("daos-csi", "pvc-copy")]; got.RestoreFrom != "snapshot-1" || got.PoolRef != "kv" {
 		t.Fatalf("a writable restore must create a DaosContainer with restoreFrom: %+v", got)

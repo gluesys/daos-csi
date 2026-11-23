@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -200,6 +201,36 @@ func TestNodeStageSetsRootOwnerOnce(t *testing.T) {
 	_, err := d.NodeStageVolume(ctx, stageReq(owner, rwx()))
 	if status.Code(err) != codes.Internal {
 		t.Fatalf("chown failure: %v", err)
+	}
+
+	// chown works, chmod fails: the root goes back to root:root so the retry
+	// sets both, instead of finding an owned root and leaving the old mode
+	d = newTestDriver(t, newFakeCRs(), newFakeFuse(), newFakeMounts())
+	cur := ownedStat{}
+	chmods := 0
+	var mode os.FileMode
+	d.stat = func(string) (os.FileInfo, error) { return cur, nil }
+	d.chown = func(_ string, u, g int) error { cur.uid, cur.gid = uint32(u), uint32(g); return nil }
+	d.chmod = func(_ string, m os.FileMode) error {
+		chmods++
+		if chmods == 1 {
+			return errors.New("input/output error")
+		}
+		mode = m
+		return nil
+	}
+	_, err = d.NodeStageVolume(ctx, stageReq(owner, rwx()))
+	if status.Code(err) != codes.Internal || !strings.Contains(err.Error(), "chmod volume root") {
+		t.Fatalf("chmod failure: %v", err)
+	}
+	if cur.uid != 0 || cur.gid != 0 {
+		t.Fatalf("a failed chmod left the root owned by %d:%d", cur.uid, cur.gid)
+	}
+	if _, err := d.NodeStageVolume(ctx, stageReq(owner, rwx())); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if cur.uid != 1001 || cur.gid != 100 || mode != 0o770|os.ModeSetgid {
+		t.Fatalf("retry: owner %d:%d mode %v", cur.uid, cur.gid, mode)
 	}
 
 	// a bad value in the context (hand-made static PV) is the caller's error

@@ -241,7 +241,11 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 		ctxPool: pool.Label, ctxContainer: spec.Label, ctxPoolUUID: pool.UUID, ctxContUUID: st.UUID,
 		ctxNamespace: ns, ctxCRName: name, ParamDestroyOnDele: destroyOnDelete(p),
 	}
-	owner.context(vc)
+	// a copy of a snapshot keeps the owner and mode it was taken with; its root
+	// may well be root:root, so the StorageClass values must not reach the node
+	if restoreFrom == "" {
+		owner.context(vc)
+	}
 	return &csi.CreateVolumeResponse{Volume: &csi.Volume{
 		VolumeId:      id,
 		CapacityBytes: req.GetCapacityRange().GetRequiredBytes(),
