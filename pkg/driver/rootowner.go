@@ -170,31 +170,51 @@ func (d *Driver) applyRootOwner(id, mnt string, o rootOwner) error {
 	if !ok {
 		return status.Errorf(codes.Internal, "stat volume root %s: no owner information", mnt)
 	}
+	want := os.FileMode(o.Mode&0o777) | modeBits(o.Mode)
+	setID := os.ModeSetuid | os.ModeSetgid | os.ModeSticky
 	if st.Uid != 0 || st.Gid != 0 {
-		return nil // set before, by us or by someone else: leave it
+		// Set before, by us or by someone else: leave it -- except the one state
+		// this function can leave behind: our owner and permission bits with the
+		// set-id bits the chown below dropped and a failed chmod did not restore.
+		if o.Mode >= 0 && o.ownedBy(st) && fi.Mode().Perm() == want.Perm() && fi.Mode()&setID != want&setID {
+			if err := d.chmod(mnt, want); err != nil {
+				return status.Errorf(codes.Internal, "chmod volume root %s to %04o: %v", mnt, o.Mode, err)
+			}
+		}
+		return nil
+	}
+	// The mode goes first, while the root still belongs to root:root: until the
+	// chown lands, every node that stages this volume sees root:root and applies
+	// the same values, so a failure on one node leaves nothing another node would
+	// take as done. Nothing is rolled back.
+	if o.Mode >= 0 {
+		if err := d.chmod(mnt, want); err != nil {
+			return status.Errorf(codes.Internal, "chmod volume root %s to %04o: %v", mnt, o.Mode, err)
+		}
 	}
 	if o.UID >= 0 || o.GID >= 0 {
 		if err := d.chown(mnt, int(o.UID), int(o.GID)); err != nil {
 			return status.Errorf(codes.Internal, "chown volume root %s to %d:%d: %v (dfuse needs --multi-user to change owners)", mnt, o.UID, o.GID, err)
 		}
-	}
-	if o.Mode >= 0 {
-		// after chown: chown clears set-id bits the mode may ask for
-		if err := d.chmod(mnt, os.FileMode(o.Mode&0o777)|modeBits(o.Mode)); err != nil {
-			// An owned root is never touched again, so a root left with the new
-			// owner and the old mode would stay that way. Give it back to root:root
-			// and the retry starts over.
-			undo := ""
-			if o.UID >= 0 || o.GID >= 0 {
-				if uerr := d.chown(mnt, 0, 0); uerr != nil {
-					undo = fmt.Sprintf("; restoring root:root also failed (%v), set the mode by hand", uerr)
+		// a chown may clear the set-id bits the mode asks for
+		if o.Mode >= 0 && want&setID != 0 {
+			if fi, err := d.stat(mnt); err != nil || fi.Mode()&setID != want&setID {
+				if err := d.chmod(mnt, want); err != nil {
+					return status.Errorf(codes.Internal, "chmod volume root %s to %04o after chown: %v", mnt, o.Mode, err)
 				}
 			}
-			return status.Errorf(codes.Internal, "chmod volume root %s to %04o: %v%s", mnt, o.Mode, err, undo)
 		}
 	}
 	klog.InfoS("set volume root owner", "volume", id, "uid", o.UID, "gid", o.GID, "mode", fmt.Sprintf("%04o", o.Mode))
 	return nil
+}
+
+// ownedBy reports whether the root has exactly the owner this would set.
+func (o rootOwner) ownedBy(st *syscall.Stat_t) bool {
+	if o.UID < 0 && o.GID < 0 {
+		return false
+	}
+	return (o.UID < 0 || uint32(o.UID) == st.Uid) && (o.GID < 0 || uint32(o.GID) == st.Gid)
 }
 
 // modeBits maps the set-id and sticky bits of a numeric mode to os.FileMode.

@@ -107,9 +107,11 @@ func TestCreateVolumeRootOwnerFromPVC(t *testing.T) {
 type ownedStat struct {
 	os.FileInfo
 	uid, gid uint32
+	mode     os.FileMode
 }
 
-func (s ownedStat) Sys() any { return &syscall.Stat_t{Uid: s.uid, Gid: s.gid} }
+func (s ownedStat) Sys() any          { return &syscall.Stat_t{Uid: s.uid, Gid: s.gid} }
+func (s ownedStat) Mode() os.FileMode { return s.mode }
 
 type rootCalls struct {
 	uid, gid int
@@ -203,34 +205,85 @@ func TestNodeStageSetsRootOwnerOnce(t *testing.T) {
 		t.Fatalf("chown failure: %v", err)
 	}
 
-	// chown works, chmod fails: the root goes back to root:root so the retry
-	// sets both, instead of finding an owned root and leaving the old mode
-	d = newTestDriver(t, newFakeCRs(), newFakeFuse(), newFakeMounts())
-	cur := ownedStat{}
-	chmods := 0
-	var mode os.FileMode
-	d.stat = func(string) (os.FileInfo, error) { return cur, nil }
-	d.chown = func(_ string, u, g int) error { cur.uid, cur.gid = uint32(u), uint32(g); return nil }
-	d.chmod = func(_ string, m os.FileMode) error {
-		chmods++
-		if chmods == 1 {
-			return errors.New("input/output error")
-		}
-		mode = m
-		return nil
+	// One root shared by two nodes (an RWX volume staged on both). The stubs
+	// model a chown that clears the set-id bits, as Linux does.
+	type sharedRoot struct {
+		st         ownedStat
+		failChmods int
 	}
-	_, err = d.NodeStageVolume(ctx, stageReq(owner, rwx()))
+	attach := func(d *Driver, r *sharedRoot) {
+		d.stat = func(string) (os.FileInfo, error) { return r.st, nil }
+		d.chown = func(_ string, u, g int) error {
+			r.st.uid, r.st.gid = uint32(u), uint32(g)
+			r.st.mode &^= os.ModeSetuid | os.ModeSetgid
+			return nil
+		}
+		d.chmod = func(_ string, m os.FileMode) error {
+			if r.failChmods > 0 {
+				r.failChmods--
+				return errors.New("input/output error")
+			}
+			r.st.mode = m
+			return nil
+		}
+	}
+	wantMode := 0o770 | os.ModeSetgid
+
+	// A's chmod fails: the root is still root:root, so nothing is half done
+	// and A's retry sets both
+	root := &sharedRoot{st: ownedStat{mode: 0o755}, failChmods: 1}
+	a := newTestDriver(t, newFakeCRs(), newFakeFuse(), newFakeMounts())
+	attach(a, root)
+	_, err = a.NodeStageVolume(ctx, stageReq(owner, rwx()))
 	if status.Code(err) != codes.Internal || !strings.Contains(err.Error(), "chmod volume root") {
 		t.Fatalf("chmod failure: %v", err)
 	}
-	if cur.uid != 0 || cur.gid != 0 {
-		t.Fatalf("a failed chmod left the root owned by %d:%d", cur.uid, cur.gid)
+	if root.st.uid != 0 || root.st.gid != 0 {
+		t.Fatalf("a failed chmod left the root owned by %d:%d", root.st.uid, root.st.gid)
 	}
-	if _, err := d.NodeStageVolume(ctx, stageReq(owner, rwx())); err != nil {
+	// B stages the same volume on another node meanwhile and completes
+	b := newTestDriver(t, newFakeCRs(), newFakeFuse(), newFakeMounts())
+	attach(b, root)
+	if _, err := b.NodeStageVolume(ctx, stageReq(owner, rwx())); err != nil {
+		t.Fatalf("node B: %v", err)
+	}
+	if root.st.uid != 1001 || root.st.gid != 100 || root.st.mode != wantMode {
+		t.Fatalf("node B: %d:%d %v", root.st.uid, root.st.gid, root.st.mode)
+	}
+	// A's retry finds B's result and keeps it
+	if _, err := a.NodeStageVolume(ctx, stageReq(owner, rwx())); err != nil {
+		t.Fatalf("node A retry: %v", err)
+	}
+	if root.st.uid != 1001 || root.st.gid != 100 || root.st.mode != wantMode {
+		t.Fatalf("node A retry changed the root: %d:%d %v", root.st.uid, root.st.gid, root.st.mode)
+	}
+
+	// the chmod after the chown (restoring the set-id bits) fails: our owner
+	// and permission bits without setgid; the retry adds the bit back
+	root = &sharedRoot{st: ownedStat{mode: 0o755}}
+	a = newTestDriver(t, newFakeCRs(), newFakeFuse(), newFakeMounts())
+	attach(a, root)
+	a.chown = func(_ string, u, g int) error {
+		root.st.uid, root.st.gid = uint32(u), uint32(g)
+		root.st.mode &^= os.ModeSetgid
+		root.failChmods = 1
+		return nil
+	}
+	if _, err := a.NodeStageVolume(ctx, stageReq(owner, rwx())); status.Code(err) != codes.Internal {
+		t.Fatalf("chmod after chown failure: %v", err)
+	}
+	if _, err := a.NodeStageVolume(ctx, stageReq(owner, rwx())); err != nil {
 		t.Fatalf("retry: %v", err)
 	}
-	if cur.uid != 1001 || cur.gid != 100 || mode != 0o770|os.ModeSetgid {
-		t.Fatalf("retry: owner %d:%d mode %v", cur.uid, cur.gid, mode)
+	if root.st.uid != 1001 || root.st.gid != 100 || root.st.mode != wantMode {
+		t.Fatalf("retry: %d:%d %v", root.st.uid, root.st.gid, root.st.mode)
+	}
+	// someone else's owned root with another mode is still left alone
+	root = &sharedRoot{st: ownedStat{uid: 1001, gid: 100, mode: 0o700}}
+	a = newTestDriver(t, newFakeCRs(), newFakeFuse(), newFakeMounts())
+	attach(a, root)
+	if _, err := a.NodeStageVolume(ctx, stageReq(owner, rwx())); err != nil || root.st.mode != 0o700 {
+		t.Fatalf("owned root changed: %v %v", err, root.st.mode)
 	}
 
 	// a bad value in the context (hand-made static PV) is the caller's error
