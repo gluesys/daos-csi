@@ -126,10 +126,15 @@ B 만으로는 부족하다. HPC 작업은 파일을 오래 열어 둔다. 경�
   - Node 를 찾지 못하면 마운트 파드를 만들지 않는다. 소유자 없는 파드는 나중에 drain 을 막기 때문이다.
   - drain 은 앱 파드와 마운트 파드를 동시에 퇴출하므로, 마운트 파드가 먼저 내려가면 종료 중인 앱의 I/O 가 실패할 수 있다.
     preStop 훅이 이 노드의 target bind 가 없어질 때까지 기다리게 할 것이다(상한은 grace period, 다음 단계).
+  - 마운트 파드에는 daos-csi 만 다는 표식 `csi.daos.gluesys.com/mount-pod=true` 를 단다. 일반 레이블(`app.kubernetes.io/component`)은
+    앱 파드도 쓸 수 있어서 마운트 파드를 가려내는 기준으로 쓰지 않는다.
   - **preStop 이 들어가기 전의 운영 절차:** 앱 파드를 먼저 비우고 남은 마운트 파드를 비운다.
-    1. `kubectl drain <node> --ignore-daemonsets --pod-selector='app.kubernetes.io/component!=mount'` 로 앱 파드를 내보낸다.
-       kubelet 이 unstage 하면서 마운트 파드도 지워진다.
-    2. `kubectl drain <node> --ignore-daemonsets` 로 남은 것을 정리한다.
+    1. `kubectl drain <node> --ignore-daemonsets --pod-selector='!csi.daos.gluesys.com/mount-pod'` 로 마운트 파드가 아닌 파드를 모두 내보낸다.
+       앱 파드의 종료가 끝나면 kubelet 이 unstage 하면서 마운트 파드도 지워진다.
+    2. 이 노드에 마운트 파드가 남지 않았는지 확인한다
+       (`kubectl get pod -A -l csi.daos.gluesys.com/mount-pod=true --field-selector spec.nodeName=<node>`).
+       남아 있으면 앱의 종료나 unstage 가 끝나지 않은 것이므로 기다린다.
+    3. 그다음 `kubectl drain <node> --ignore-daemonsets` 로 남은 것을 정리한다.
 - **노드 재부팅.** 마운트 파드도 사라진다. kubelet 이 앱 파드를 다시 만들면서 stage 를 부르므로 새 마운트 파드가 뜬다.
   고아 정리는 3절의 조정 루프가 맡는다.
 
@@ -193,7 +198,7 @@ B 만으로는 부족하다. HPC 작업은 파일을 오래 열어 둔다. 경�
 | 앱 파드가 계속 쓰는 중에 노드 플러그인 파드 삭제 | 쓰기 오류 0, 열려 있던 fd 로 계속 쓰기, 데이터 해시 일치 |
 | `helm upgrade` 로 노드 플러그인 RollingUpdate | 위와 같음 |
 | 마운트 파드 강제 종료 | `VolumeCondition` abnormal·Event 보고. `remountOnRecover` 와 HostToContainer 가 있으면 경로 복구, 없으면 문서대로 실패 |
-| 노드 drain(마운트 파드가 남은 상태에서 5절 절차) | `--force` 없이 drain 완료, 종료 중인 앱에 볼륨 I/O 오류 없음, 마운트 파드 0 |
+| 노드 drain(마운트 파드가 남은 상태에서 5절 절차) | DAOS PVC 를 쓰는 앱 파드 중 하나에 `app.kubernetes.io/component=mount` 를 단다. 그 파드도 1단계에서 퇴출되고 종료 I/O 오류가 없어야 한다. 2단계에서 마운트 파드 0 을 확인한 뒤 3단계를 시작하고, `--force` 없이 drain 이 끝나야 한다 |
 | 노드 재부팅 | 앱 파드 재생성 뒤 새 마운트 파드로 정상, 고아 0 |
 | `process` → `pod` 전환(6절 절차) | 앱을 비운 뒤 플러그인 교체, 다시 뜬 앱의 새 stage 가 마운트 파드를 씀, 옛 상태 파일 정리 |
 | 이미 `pod` 로 stage 된 볼륨에서 플러그인 RollingUpdate | 열려 있던 fd 로 계속 쓰기, 오류 0(위 두 줄과 같은 기준) |
@@ -289,7 +294,7 @@ e2e 에는 앞의 두 줄을 회귀 시험으로 넣는다. 지금 e2e 에는 �
 - **마운트 파드 스크립트가 죽은 dfuse 를 그 자리에서 다시 띄운다.** 죽은 마운트를 걷어 낸 뒤 다시 띄우므로 컨테이너 재시작 back-off 가 없다.
   이렇게 해도 앱 파드의 bind 는 돌아오지 않는다(4절). 새 앱 파드부터 정상이다.
 
-**리뷰 반영(daos-csi !10, 387a3c39):** 마운트 파드의 컨트롤러를 Node 로 두었다(5절 drain). 그 밖에 세 가지를 고쳤다.
+**리뷰 반영(daos-csi !10, 387a3c39·이후):** 마운트 파드 표식 레이블 `csi.daos.gluesys.com/mount-pod` 를 추가하고, 소유자 Node UID 는 파드를 만들 때마다 조회한다. 마운트 파드의 컨트롤러를 Node 로 두었다(5절 drain). 그 밖에 세 가지를 고쳤다.
 - 상태 파일을 읽지 못했거나 마운트가 아직 pod 에 bind 된 마운트 파드는 고아로 보지 않는다.
 - API 호출에 상한을 두었다.
 - 63자를 넘는 노드 이름도 레이블로 쓸 수 있게 했다.
