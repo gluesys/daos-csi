@@ -1,0 +1,183 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- Copyright 2026 Gluesys Co., Ltd. -->
+
+# ADR-csi-002: 볼륨별 마운트 파드 — dfuse 수명을 노드 플러그인에서 떼어 낸다
+
+- 상태: 제안(초안)
+- 날짜: 2026-11-27
+- 대체 대상: ADR-csi-001 의 "볼륨당 dfuse 를 노드 플러그인의 자식 프로세스로" 부분(나머지는 유지)
+- 결정자:
+
+## 배경
+
+ADR-csi-001 은 노드 플러그인 안에서 볼륨마다 dfuse 를 자식 프로세스로 띄우고, 재시작하면 상태 파일로 다시 띄우기로 했다.
+마운트 파드 방식(후보 3)은 "옳은 방향이지만 Phase 2 종료 기준에 과하다"며 후보로 남겼다.
+
+그 결과 노드 플러그인이 재시작되면 다음 일이 일어난다.
+
+1. 노드 플러그인 컨테이너가 끝나면서 자식 dfuse 가 모두 죽는다. FUSE 마운트는 데몬이 사라지면 되살릴 수 없다(`ENOTCONN`).
+2. 새 플러그인이 상태 파일로 드라이버 경로(`/var/lib/daos-csi/mounts/<volume>`)에 dfuse 를 새로 띄운다. **새 파드는 정상이다.**
+3. **이미 실행 중인 파드는 끊긴 채로 남는다.** 파드의 target 경로 bind 는 경로가 아니라 옛 FUSE 마운트 자체를 가리킨다.
+   kubelet 은 실행 중인 파드에 `NodePublishVolume` 을 다시 부르지 않는다. 다시 bind 하더라도 컨테이너의 마운트 전파가
+   기본값(private)이라 안으로 들어가지 않는다.
+4. 그 노드에서 DAOS PV 를 쓰는 파드를 모두 다시 만들어야 한다.
+
+지금의 운영 대책은 `csi.nodeUpdateStrategy: OnDelete` 로 두고, 노드를 비운 뒤 플러그인을 교체하는 것이다(README "알려진 제한").
+이 대책은 **계획된 업그레이드만** 막는다. 예기치 않은 재시작(OOM, 노드 압박 퇴출, 사이드카 재시작에 휘말림, 버그)은 막지 못한다.
+
+**이 결정을 지금 다시 여는 이유.** HPC 센터의 사전 시험(2026-11)이 이 항목을 요구사항으로 짚었다.
+그 환경의 사용자 파드는 계정 UID 로 오래 도는 HPC 작업이다. 플러그인이 한 번 재시작하면 그 노드의 작업이 모두 실패하고,
+사용자는 원인을 알기 어렵다. 같은 문제는 FUSE 기반 CSI 드라이버가 공통으로 겪었다. 최근 드라이버들은 데몬을 플러그인 밖으로
+빼는 구조로 해결했다. JuiceFS 와 Fluid 는 마운트 파드를, Mountpoint for S3 CSI v2 는 Mountpoint Pod 를, GKE gcsfuse 는 앱 파드 사이드카를,
+Azure blob-csi 는 호스트의 blobfuse-proxy 를 쓴다.
+
+## 후보
+
+| 후보 | 내용 | 플러그인 재시작 | dfuse 자체 장애 | 비용 |
+|---|---|---|---|---|
+| A. 현행 유지 | 자식 프로세스 + 상태 파일, OnDelete·drain 운영 | 실행 중인 파드 끊김 | 끊김 | 없음 |
+| B. 다시 bind 해서 복구 | A 에 더해, 복구 뒤 target 경로에 새 마운트를 다시 bind. 앱 컨테이너는 `mountPropagation: HostToContainer` 가 필요하다 | 경로는 돌아오지만 **열려 있던 fd 는 계속 실패** | 같음 | 작음 |
+| C. 볼륨별 마운트 파드 | dfuse 를 볼륨·노드마다 별도 파드로 실행한다. 플러그인은 그 파드를 만들고 지우기만 한다 | **영향 없음**(fd 유지) | 끊김(B 를 겹치면 경로만 복구) | 중간 |
+| D. 호스트 위임(`systemd-run`) | 호스트 systemd 단위로 dfuse 실행 | 영향 없음 | 끊김 | ADR-csi-001 에서 기각했다(호스트에 DAOS 클라이언트가 필요) |
+| E. FUSE 세션 인계 | `/dev/fuse` fd 를 새 프로세스에 넘겨 데몬 교체도 무중단으로(JuiceFS smooth upgrade) | 영향 없음 | 영향 없음(교체 시) | 크다. dfuse 가 지원하지 않는다 |
+
+B 만으로는 부족하다. HPC 작업은 파일을 오래 열어 둔다. 경로가 돌아와도 열려 있던 fd 는 옛 FUSE 세션에 묶여 있어 계속 오류를 낸다.
+결국 작업이 실패한다.
+
+## 결정
+
+**C 를 채택하고, 마운트 파드 자체의 장애에는 B 를 선택 기능으로 겹친다.** E 는 재검토 조건으로 둔다.
+
+### 1. 마운트 파드의 단위와 수명
+
+- **볼륨 하나, 노드 하나에 마운트 파드 하나.** 수명은 kubelet 의 stage/unstage 와 같다.
+  - `NodeStageVolume` 이 마운트 파드를 만들거나 기존 것을 채택하고, 마운트가 보일 때까지 기다린다.
+  - `NodeUnstageVolume` 이 마운트 파드를 지운다.
+  - kubelet 이 노드당 한 번만 stage 하므로 별도 참조 계수가 필요 없다. 같은 노드의 여러 파드는 지금처럼 같은 마운트를 bind 해서 나눠 쓴다.
+- 파드는 `spec.nodeName` 으로 노드에 고정한다. 스케줄러를 거치지 않아 기동이 빠르고, 자원 부족으로 다른 노드에 뜰 일이 없다.
+- 이름은 `daos-mnt-<노드 해시>-<볼륨 해시>` 로, 네임스페이스는 CSI 와 같은 곳으로 한다.
+  레이블에는 `csi.daos.gluesys.com/volume`, `csi.daos.gluesys.com/node`, `app.kubernetes.io/managed-by=daos-csi` 를 단다.
+- **볼륨 상태는 마운트 파드가 들고 있다.** 레이블과 애노테이션에 pool·container·snapEpoch·마운트 경로를 적는다.
+  플러그인이 기동하면 자기 노드의 마운트 파드 목록을 읽어 채택한다. 상태 파일은 전환 기간에만 읽는다(6절).
+
+### 2. 마운트 파드 스펙
+
+- 컨테이너 하나만 둔다. `dfuse --foreground --pool --container --mountpoint /var/lib/daos-csi/mounts/<volume>`.
+  `--multi-user`·`--snap-epoch`·`csi.dfuseArgs` 는 지금처럼 전달한다.
+- 이미지는 DAOS client 이미지(`daos-client`)를 쓴다. 노드 플러그인 이미지를 쓰지 않으므로, **플러그인을 업그레이드해도 마운트 파드 이미지는 바뀌지 않는다.**
+- 마운트 경로 `/var/lib/daos-csi` 는 hostPath 에 `mountPropagation: Bidirectional` 로 건다. 파드 안에서 만든 FUSE 마운트가 호스트와
+  노드 플러그인에 보여야, 플러그인이 지금처럼 target 경로로 bind 할 수 있기 때문이다. 그래서 privileged 가 필요하다
+  (Bidirectional 의 조건이다. `/dev/fuse` 도 쓴다).
+- `hostNetwork: true` 로 둔다. DAOS 클라이언트 제약이다(daos-operator ADR-002, 여정 문서 §5.8-2).
+- **agent 소켓은 노드 단위 agent 를 쓴다.** 지금 노드 플러그인 파드의 agent 사이드카는 소켓을 emptyDir 에 두므로, 플러그인과 함께 사라진다.
+  마운트 파드는 DaosSystem `spec.clientAgent` 가 띄우는 노드 agent DaemonSet 의 hostPath 소켓을 마운트한다.
+  그래서 **마운트 파드 모드는 `spec.clientAgent` 를 전제로 한다.** 차트가 둘을 함께 켜고, 빠지면 설치 단계에서 실패시킨다.
+- **자원과 우선순위.** 마운트 파드가 죽는 것은 곧 그 볼륨의 장애다.
+  - requests 와 limits 를 같게 둬서 Guaranteed QoS 로 만든다. 값은 차트 기본값으로 두고 StorageClass 파라미터로 덮을 수 있게 한다.
+  - `priorityClassName: system-node-critical` 을 준다.
+  - dfuse 의 메모리 사용(캐시, 스레드 수)은 실측해서 기본값을 정한다.
+- `restartPolicy: Always` 로 둔다. dfuse 가 죽으면 kubelet 이 다시 띄우고, 그 사이 마운트는 B 의 범위로 넘어간다(4절).
+- `terminationGracePeriodSeconds` 를 넉넉히 두고 preStop 훅을 단다. 이 노드에서 이 마운트를 bind 한 target 이 남아 있으면 기다린다
+  (5절, drain).
+
+### 3. 노드 플러그인의 역할 변화
+
+- dfuse 를 직접 실행하지 않는다. 마운트 파드를 만들고, 기다리고, 채택하고, 지운다.
+  루트 소유자 적용(`applyRootOwner`), target bind, `NodeGetVolumeStats` 는 지금처럼 플러그인이 맡는다. 마운트가 호스트에 보이기 때문이다.
+- RBAC: 노드 플러그인 서비스 계정에 **자기 네임스페이스의** pods `create/get/list/watch/delete` 를 준다(Role, ClusterRole 아님).
+  privileged 파드를 만들 수 있는 권한이므로 범위를 좁게 둔다.
+  - 파드 스펙은 코드에서만 만든다. 사용자 입력은 정해진 값(자원, dfuse 인자 허용 목록)으로만 받는다.
+  - 네임스페이스의 PodSecurity 는 지금도 privileged 다(노드 플러그인 자체가 privileged).
+- 플러그인이 기동하면 조정 루프를 돈다.
+  - 자기 노드의 마운트 파드와 kubelet 의 staged 볼륨을 대조한다.
+  - stage 기록이 없고 bind 도 없는 마운트 파드는 고아이므로 지운다.
+  - 마운트 파드가 없는데 bind 가 남은 볼륨은 이상 상태로 보고한다(4절).
+
+### 4. 마운트 파드가 죽었을 때 (B 를 겹친다)
+
+마운트 파드로 옮겨도 dfuse 자체가 죽는 경우는 남는다. 그때의 동작을 정해 둔다.
+
+- **감지.** 마운트 파드가 Ready 가 아니거나 마운트가 `ENOTCONN` 을 내면 다음을 한다.
+  - `NodeGetVolumeStats` 의 `VolumeCondition` 을 abnormal 로 보고한다(CSI volume health).
+  - PVC 와 영향받은 파드에 Event 를 남긴다.
+- **복구(선택 기능, StorageClass `remountOnRecover: "true"`).** 마운트 파드가 다시 마운트하면, 플러그인이 그 볼륨의 target 경로마다 새 마운트를 다시 bind 한다.
+  - 앱 컨테이너에 `mountPropagation: HostToContainer` 가 있으면 경로가 돌아온다.
+  - 열려 있던 fd 는 돌아오지 않는다. 문서에 그렇게 적는다.
+  - 사용자 파드에 HostToContainer 를 넣는 일은 사용자 몫이다. daos-operator 의 인터셉션 웹훅처럼 주입하는 방법은 후속으로 검토한다.
+- **자동으로 앱 파드를 지우지 않는다.** 작업을 죽일지는 사용자나 상위 스케줄러가 판단한다. 데이터 파기와 같은 계열의 "사람 판단" 원칙이다.
+
+### 5. 업그레이드·drain·재부팅
+
+- **노드 플러그인 업그레이드는 무중단이다.** 이 ADR 의 목적이다. `RollingUpdate` 가 다시 기본값이 될 수 있다.
+  `OnDelete` 는 선택지로 남긴다.
+- **마운트 파드(dfuse·DAOS 클라이언트) 업그레이드는 무중단이 아니다.**
+  - 이미 떠 있는 마운트 파드는 볼륨이 unstage 될 때까지 옛 이미지로 남는다. 새로 stage 되는 볼륨만 새 이미지를 쓴다.
+  - 노드 전체를 새 클라이언트로 바꾸려면 지금처럼 drain 한다. 이 버전 혼재를 문서와 상태값(마운트 파드 이미지 태그)으로 드러낸다.
+- **drain.** `kubectl drain` 은 DaemonSet 이 아닌 파드를 모두 퇴출하므로, 마운트 파드가 앱 파드보다 먼저 내려갈 수 있다.
+  preStop 훅이 이 노드의 target bind 가 없어질 때까지 기다린다(상한은 grace period). 실장비에서 확인할 항목이다.
+- **노드 재부팅.** 마운트 파드도 사라진다. kubelet 이 앱 파드를 다시 만들면서 stage 를 부르므로 새 마운트 파드가 뜬다.
+  고아 정리는 3절의 조정 루프가 맡는다.
+
+### 6. 전환
+
+- 차트 값 `csi.mountMode: process | pod` 를 둔다. 첫 릴리스의 기본값은 `process`(현행)다. 실장비 검증을 마친 다음 릴리스에서 `pod` 로 바꾼다.
+- 플러그인은 두 방식을 함께 다룬다. 이미 `process` 로 stage 된 볼륨은 unstage 될 때까지 그대로 두고, 새 stage 만 지정된 방식을 따른다.
+  상태 파일에 방식을 기록한다.
+- 처음 설치하는 곳은 처음부터 `pod` 로 시작할 수 있다.
+
+## 근거
+
+- **목표는 "플러그인 재시작이 실행 중인 작업을 죽이지 않는다"이고, C 만이 열려 있던 fd 까지 지킨다.** B 는 경로만 돌아온다.
+  D 는 호스트 의존(ADR-csi-001 근거)을 다시 들여온다. E 는 dfuse 가 지원하지 않는다.
+- 마운트 파드는 업계에서 검증된 구조다(JuiceFS, Fluid, Mountpoint S3 v2). 운영자가 `kubectl` 로 볼륨별 dfuse 의 로그·자원·상태를 볼 수 있어
+  지원 비용도 줄어든다. 지금은 dfuse 로그가 노드 플러그인 로그에 섞여 있다.
+- kubelet 의 stage/unstage 가 이미 "노드당 한 번" 계수를 해 주므로, JuiceFS 처럼 참조 계수 애노테이션을 따로 관리할 필요가 없다.
+  구현이 그만큼 작다.
+- ADR-csi-001 의 나머지 결정은 그대로 유효하다. 드라이버 소유 경로, kubelet staging 경로에 bind 하지 않기, 볼륨 ID 규칙이 그렇다.
+
+## 결과와 트레이드오프
+
+- **기동이 느려진다.** stage 에 파드 생성과 컨테이너 시작이 더해진다. 이미지가 노드에 있으면 수 초로 예상한다(실측 필요).
+  이미지 pull 이 처음이면 더 길다. 기존 종료 기준("helm install → 15분 내 PV 마운트", 실측 30초)은 넉넉하다.
+- **노드당 파드 수가 볼륨 수만큼 는다.** 노드의 `maxPods`(기본 110)를 함께 쓴다. 노드에 볼륨이 많은 환경(사용자별 PVC)에서는 한도에 닿을 수 있으므로,
+  대상 환경의 노드당 동시 볼륨 수를 확인해야 한다.
+- **자원 회계가 정직해진다.** 지금은 모든 dfuse 의 메모리가 노드 플러그인 limits 하나에 묶여, 볼륨이 늘면 플러그인 전체가 OOM 위험에 놓인다.
+  마운트 파드로 나누면 볼륨 하나의 문제가 그 볼륨에 머문다.
+- **노드 플러그인 권한이 늘어난다**(자기 네임스페이스의 파드 생성). 3절의 제한으로 줄인다.
+- **노드 agent DaemonSet 이 필수가 된다.** 그 agent 가 재시작될 때 떠 있는 dfuse 가 영향을 받는지는 확인되지 않았다(미결 1).
+- 상태의 원천이 상태 파일에서 Kubernetes API(마운트 파드)로 옮겨 간다. API 서버가 안 될 때 stage 가 실패한다. 이미 stage 된 마운트에는 영향이 없다.
+
+## 미결 (구현 전에 확인할 것)
+
+1. 노드 agent 가 재시작될 때 떠 있는 dfuse 의 동작: 계속 동작하는가, 새 컨테이너 열기만 실패하는가, `--multi-user` 자격 확인은 어떤가.
+2. dfuse 메모리 실측: 기본 캐시 설정에서 볼륨당 RSS. 이 값으로 Guaranteed 기본값을 정한다.
+3. preStop 대기로 drain 순서 문제가 실제로 풀리는지. `kubectl drain` 과 클러스터 오토스케일러 둘 다 확인한다.
+4. `system-node-critical` 을 CSI 네임스페이스에서 쓸 수 있는지. 클러스터의 ResourceQuota 나 admission 설정에 따라 다르다.
+5. 대상 환경의 노드당 예상 볼륨 수와 `maxPods`.
+6. HostToContainer 주입(4절)을 operator 웹훅으로 할지.
+
+## 검증 계획 (실장비, 레인 B 와 레인 A)
+
+| 시험 | 합격 기준 |
+|---|---|
+| 앱 파드가 계속 쓰는 중에 노드 플러그인 파드 삭제 | 쓰기 오류 0, 열려 있던 fd 로 계속 쓰기, 데이터 해시 일치 |
+| `helm upgrade` 로 노드 플러그인 RollingUpdate | 위와 같음 |
+| 마운트 파드 강제 종료 | `VolumeCondition` abnormal·Event 보고. `remountOnRecover` 와 HostToContainer 가 있으면 경로 복구, 없으면 문서대로 실패 |
+| 노드 drain | 앱 파드가 먼저 끝나고 마운트 파드가 뒤따름, I/O 오류 없음 |
+| 노드 재부팅 | 앱 파드 재생성 뒤 새 마운트 파드로 정상, 고아 0 |
+| `process` → `pod` 전환 | 기존 볼륨 유지, 새 볼륨은 마운트 파드, unstage 뒤 상태 파일 정리 |
+| 노드당 볼륨 50개 | stage 시간 분포, 노드 메모리, 파드 수 |
+
+e2e 에는 앞의 두 줄을 회귀 시험으로 넣는다. 지금 e2e 에는 플러그인 재시작 시험이 없다.
+
+## 재검토 조건
+
+- dfuse 가 FUSE 세션 인계(fd 전달)를 지원할 때. 그러면 마운트 파드 업그레이드까지 무중단이 된다(후보 E).
+- DAOS 3.0 에서 클라이언트 구조가 바뀔 때.
+- 노드당 볼륨 수 때문에 볼륨별 파드가 맞지 않는 환경이 나올 때. 그때는 노드당 마운트 파드 하나에 dfuse 여러 개를 두는 방식을 비교한다.
+
+## 참고
+
+- ADR-csi-001(이 저장소), daos-operator ADR-002(hostNetwork), README "알려진 제한"
+- JuiceFS CSI: mount pod, smooth upgrade, 마운트 지점 자동 복구(HostToContainer)
+- Mountpoint for Amazon S3 CSI Driver v2: Mountpoint Pod
