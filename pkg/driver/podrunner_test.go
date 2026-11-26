@@ -329,6 +329,25 @@ func TestMountPodIsOwnedByItsNode(t *testing.T) {
 	if c == nil || c.Kind != "Node" || c.Name != "node-a" || c.UID != "node-a-uid" {
 		t.Fatalf("the Node must be the mount pod's controller: %+v", p.OwnerReferences)
 	}
+	if p.Labels[LabelMountPod] != "true" {
+		t.Fatalf("mount pods carry the daos-csi marker drain selects on: %v", p.Labels)
+	}
+	// the node registers again under the same name: a new pod must name the new UID
+	if err := cs.CoreV1().Nodes().Delete(ctx, "node-a", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cs.CoreV1().Nodes().Create(ctx, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", UID: "node-a-uid-2"}}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	mp2 := "/var/lib/daos-csi/mounts/pvc-3"
+	mounts.mounts[mp2] = "dfuse"
+	if err := r.Start(ctx, FuseSource{Pool: "pu", Container: "cu3"}, mp2); err != nil {
+		t.Fatal(err)
+	}
+	p2, _ := cs.CoreV1().Pods("daos-system").Get(ctx, r.PodName(mp2), metav1.GetOptions{})
+	if c := metav1.GetControllerOf(p2); c == nil || c.UID != "node-a-uid-2" {
+		t.Fatalf("a re-registered node's new UID must own new pods: %+v", p2.OwnerReferences)
+	}
 	// no Node, no pod: a pod without an owner would block drain later
 	r2, _ := newTestPodRunner(mounts)
 	r2.NodeName = "node-missing"

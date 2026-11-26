@@ -40,9 +40,12 @@ import (
 
 // Mount pod labels and annotations (ADR-csi-002).
 const (
-	LabelComponent   = "app.kubernetes.io/component"
-	LabelManagedBy   = "app.kubernetes.io/managed-by"
-	LabelMountNode   = "csi.daos.gluesys.com/node"
+	LabelComponent = "app.kubernetes.io/component"
+	LabelManagedBy = "app.kubernetes.io/managed-by"
+	LabelMountNode = "csi.daos.gluesys.com/node"
+	// LabelMountPod marks daos-csi's mount pods and nothing else: drain them last
+	// with kubectl drain --pod-selector='!csi.daos.gluesys.com/mount-pod' first.
+	LabelMountPod    = "csi.daos.gluesys.com/mount-pod"
 	ComponentMount   = "mount"
 	AnnMountpoint    = "csi.daos.gluesys.com/mountpoint"
 	AnnMountSource   = "csi.daos.gluesys.com/source"
@@ -102,9 +105,6 @@ type PodRunner struct {
 	// recovery's listing); 0 = 15s. A stuck API server must not keep the plugin
 	// from serving or a publish handler waiting forever.
 	APITimeout time.Duration
-
-	// nodeUID: the Node owns every mount pod (see podSpec); looked up once.
-	nodeUID types.UID
 
 	// stat is os.Stat, replaced in tests to produce ENOTCONN.
 	stat  func(string) (os.FileInfo, error)
@@ -303,7 +303,7 @@ func (r *PodRunner) Running(mountpoint string) bool {
 func (r *PodRunner) MountPods(ctx context.Context) (map[string]string, error) {
 	ctx, cancel := r.apiContext(ctx)
 	defer cancel()
-	sel := fmt.Sprintf("%s=%s,%s=%s", LabelComponent, ComponentMount, LabelMountNode, nodeLabelValue(r.NodeName))
+	sel := fmt.Sprintf("%s=true,%s=%s", LabelMountPod, LabelMountNode, nodeLabelValue(r.NodeName))
 	l, err := r.Client.CoreV1().Pods(r.Namespace).List(ctx, metav1.ListOptions{LabelSelector: sel})
 	if err != nil {
 		return nil, err
@@ -346,25 +346,18 @@ func nodeLabelValue(node string) string {
 	return "h-" + hex.EncodeToString(h[:20])
 }
 
-// ownerNode returns the Node's UID, looked up once. The Node owns the mount pods:
+// ownerNode returns the Node's current UID. The Node owns the mount pods:
 // kubectl drain evicts pods with a controller and refuses bare ones without
-// --force, and deleting the Node collects its mount pods.
+// --force, and deleting the Node collects its mount pods. It is looked up for
+// every new pod, not cached: a node registered again under the same name has a
+// new UID, and a pod owned by the old one would be garbage-collected.
 func (r *PodRunner) ownerNode(ctx context.Context) (types.UID, error) {
-	r.mu.Lock()
-	uid := r.nodeUID
-	r.mu.Unlock()
-	if uid != "" {
-		return uid, nil
-	}
 	ctx, cancel := r.apiContext(ctx)
 	defer cancel()
 	n, err := r.Client.CoreV1().Nodes().Get(ctx, r.NodeName, metav1.GetOptions{})
 	if err != nil {
 		return "", fmt.Errorf("get node %s (owner of its mount pods): %w", r.NodeName, err)
 	}
-	r.mu.Lock()
-	r.nodeUID = n.UID
-	r.mu.Unlock()
 	return n.UID, nil
 }
 
@@ -420,7 +413,7 @@ func (r *PodRunner) podSpec(name string, src FuseSource, mountpoint string, owne
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: name, Namespace: r.Namespace,
-			Labels:          map[string]string{LabelComponent: ComponentMount, LabelManagedBy: "daos-csi", LabelMountNode: nodeLabelValue(r.NodeName)},
+			Labels:          map[string]string{LabelComponent: ComponentMount, LabelManagedBy: "daos-csi", LabelMountNode: nodeLabelValue(r.NodeName), LabelMountPod: "true"},
 			OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Node", Name: r.NodeName, UID: owner, Controller: ptr.To(true)}},
 			Annotations:     map[string]string{AnnMountpoint: mountpoint, AnnMountSource: src.String()},
 		},
