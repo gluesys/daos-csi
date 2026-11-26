@@ -473,3 +473,52 @@ func TestPodRunnerAPICallsAreBounded(t *testing.T) {
 		t.Fatalf("API calls must be bounded by APITimeout: took %s", el)
 	}
 }
+
+// Pods an earlier build made carry the component label but not the marker:
+// recovery must still adopt or remove them, and leave other daos-csi pods alone.
+func TestRecoveryFindsMountPodsWithoutTheMarker(t *testing.T) {
+	ctx := context.Background()
+	mounts := newFakeMounts()
+	r, cs := newTestPodRunner(mounts)
+	stagingDir := t.TempDir()
+	r.StagingDir = stagingDir
+	d, _ := New(Config{Endpoint: "unix:///tmp/x.sock", NodeID: "node-a", Containers: newFakeCRs(), Namespace: "n", Mounter: mounts, Fuse: r,
+		StagingDir: stagingDir, KubeletDir: t.TempDir()})
+	d.mountinfo = filepath.Join(t.TempDir(), "none")
+	kept, gone := d.stagePath("pvc-kept"), d.stagePath("pvc-gone")
+	old := func(name, mp string, labels map[string]string) {
+		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "daos-system", Labels: labels,
+			Annotations: map[string]string{AnnMountpoint: mp, AnnMountSource: "pu/" + filepath.Base(mp)}}}
+		if _, err := cs.CoreV1().Pods("daos-system").Create(ctx, p, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldLabels := map[string]string{LabelComponent: ComponentMount, LabelManagedBy: "daos-csi", LabelMountNode: "node-a"}
+	old(r.PodName(kept), kept, oldLabels)
+	old(r.PodName(gone), gone, oldLabels)
+	// a daos-csi pod on this node that is not a mount pod
+	old("daos-csi-other", "/elsewhere", map[string]string{LabelManagedBy: "daos-csi", LabelMountNode: "node-a"})
+	mounts.mounts[kept] = "dfuse"
+	if err := os.MkdirAll(filepath.Join(stagingDir, "state"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.saveState(volumeState{VolumeID: "pvc-kept", Pool: "pu", Container: "pvc-kept", Mount: kept}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.recoverMounts(ctx); err != nil {
+		t.Fatal(err)
+	}
+	get := func(name string) error {
+		_, err := cs.CoreV1().Pods("daos-system").Get(ctx, name, metav1.GetOptions{})
+		return err
+	}
+	if get(r.PodName(kept)) != nil {
+		t.Fatal("an old-format pod of a staged volume must stay")
+	}
+	if get(r.PodName(gone)) == nil {
+		t.Fatal("an old-format orphan must be removed")
+	}
+	if get("daos-csi-other") != nil {
+		t.Fatal("a daos-csi pod that is not a mount pod must be left alone")
+	}
+}

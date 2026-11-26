@@ -303,14 +303,21 @@ func (r *PodRunner) Running(mountpoint string) bool {
 func (r *PodRunner) MountPods(ctx context.Context) (map[string]string, error) {
 	ctx, cancel := r.apiContext(ctx)
 	defer cancel()
-	sel := fmt.Sprintf("%s=true,%s=%s", LabelMountPod, LabelMountNode, nodeLabelValue(r.NodeName))
+	// daos-csi's pods on this node, then mount pods among them: by the marker, or
+	// by the component label alone for pods an earlier build made without it
+	sel := fmt.Sprintf("%s=daos-csi,%s=%s", LabelManagedBy, LabelMountNode, nodeLabelValue(r.NodeName))
 	l, err := r.Client.CoreV1().Pods(r.Namespace).List(ctx, metav1.ListOptions{LabelSelector: sel})
 	if err != nil {
 		return nil, err
 	}
 	out := map[string]string{}
 	for _, p := range l.Items {
-		out[p.Annotations[AnnMountpoint]] = p.Name
+		if p.Labels[LabelMountPod] != "true" && p.Labels[LabelComponent] != ComponentMount {
+			continue
+		}
+		if mp := p.Annotations[AnnMountpoint]; mp != "" && strings.HasPrefix(p.Name, mountPodPrefix) {
+			out[mp] = p.Name
+		}
 	}
 	return out, nil
 }
