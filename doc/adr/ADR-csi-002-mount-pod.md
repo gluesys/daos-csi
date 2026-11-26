@@ -72,10 +72,16 @@ B 만으로는 부족하다. HPC 작업은 파일을 오래 열어 둔다. 경�
 - **agent 소켓은 노드 단위 agent 를 쓴다.** 지금 노드 플러그인 파드의 agent 사이드카는 소켓을 emptyDir 에 두므로, 플러그인과 함께 사라진다.
   마운트 파드는 DaosSystem `spec.clientAgent` 가 띄우는 노드 agent DaemonSet 의 hostPath 소켓을 마운트한다.
   그래서 **마운트 파드 모드는 `spec.clientAgent` 를 전제로 한다.** 차트가 둘을 함께 켜고, 빠지면 설치 단계에서 실패시킨다.
+  - 실측(부록 A-1): 떠 있는 dfuse 는 agent 가 5분 꺼져 있어도 영향이 없다. agent 는 **dfuse 를 띄울 때만** 필요하다.
+  - 그래서 마운트 파드는 dfuse 를 띄우기 전에 소켓에 **실제로 접속되는지** 기다린다. agent 가 내려가도 hostPath 에 소켓 파일이 남으므로
+    파일이 있는지만 보면 안 된다(접속 거부 `ECONNREFUSED`). 지금 노드 플러그인의 `waitForAgentSocket` 과 같은 역할이다.
 - **자원과 우선순위.** 마운트 파드가 죽는 것은 곧 그 볼륨의 장애다.
   - requests 와 limits 를 같게 둬서 Guaranteed QoS 로 만든다. 값은 차트 기본값으로 두고 StorageClass 파라미터로 덮을 수 있게 한다.
   - `priorityClassName: system-node-critical` 을 준다.
-  - dfuse 의 메모리 사용(캐시, 스레드 수)은 실측해서 기본값을 정한다.
+  - 메모리 기본값은 실측(부록 A-2)으로 정한다. **dfuse 메모리는 이벤트 큐 수(`--eq-count`)에 비례하고 스레드 수와는 거의 무관하다.**
+    기본값(큐 1개)에서는 볼륨당 RSS 가 약 100~160 MiB 였다. 그래서 기본 requests=limits 는 256 MiB 로 둔다.
+    `csi.dfuseArgs` 에 `--eq-count` 를 주면 큐 하나당 약 30~40 MiB 를 더한다(ofi+tcp 실측, verbs 는 미측정).
+    플러그인이 dfuse 인자에서 큐 수를 읽어 기본값을 계산한다.
 - `restartPolicy: Always` 로 둔다. dfuse 가 죽으면 kubelet 이 다시 띄우고, 그 사이 마운트는 B 의 범위로 넘어간다(4절).
 - `terminationGracePeriodSeconds` 를 넉넉히 두고 preStop 훅을 단다. 이 노드에서 이 마운트를 bind 한 target 이 남아 있으면 기다린다
   (5절, drain).
@@ -141,16 +147,21 @@ B 만으로는 부족하다. HPC 작업은 파일을 오래 열어 둔다. 경�
   이미지 pull 이 처음이면 더 길다. 기존 종료 기준("helm install → 15분 내 PV 마운트", 실측 30초)은 넉넉하다.
 - **노드당 파드 수가 볼륨 수만큼 는다.** 노드의 `maxPods`(기본 110)를 함께 쓴다. 노드에 볼륨이 많은 환경(사용자별 PVC)에서는 한도에 닿을 수 있으므로,
   대상 환경의 노드당 동시 볼륨 수를 확인해야 한다.
+- **노드 메모리.** 볼륨당 dfuse 하나는 지금 구조에서도 같다. 다만 지금은 그 메모리가 노드 플러그인 하나에 합쳐져 있어 보이지 않을 뿐이다.
+  기본 설정에서 볼륨 50개면 약 5~8 GiB 이고, `--eq-count` 를 늘리면 그 배수로 커진다. 노드당 볼륨이 많은 환경에서는
+  **풀 단위 dfuse**(컨테이너를 지정하지 않고 풀을 마운트해 컨테이너를 하위 디렉터리로 bind)가 대안이다. 볼륨 격리와 볼륨별
+  옵션(스냅숏 epoch, dfuse 인자)을 잃으므로 이 ADR 에서는 택하지 않고 재검토 조건에 둔다.
 - **자원 회계가 정직해진다.** 지금은 모든 dfuse 의 메모리가 노드 플러그인 limits 하나에 묶여, 볼륨이 늘면 플러그인 전체가 OOM 위험에 놓인다.
   마운트 파드로 나누면 볼륨 하나의 문제가 그 볼륨에 머문다.
 - **노드 플러그인 권한이 늘어난다**(자기 네임스페이스의 파드 생성). 3절의 제한으로 줄인다.
-- **노드 agent DaemonSet 이 필수가 된다.** 그 agent 가 재시작될 때 떠 있는 dfuse 가 영향을 받는지는 확인되지 않았다(미결 1).
+- **노드 agent DaemonSet 이 필수가 된다.** 떠 있는 dfuse 는 agent 재시작이나 중단의 영향을 받지 않는다(부록 A-1).
+  agent 가 없는 동안에는 **새 볼륨 stage 만** 실패하고, kubelet 의 재시도로 회복된다.
 - 상태의 원천이 상태 파일에서 Kubernetes API(마운트 파드)로 옮겨 간다. API 서버가 안 될 때 stage 가 실패한다. 이미 stage 된 마운트에는 영향이 없다.
 
 ## 미결 (구현 전에 확인할 것)
 
-1. 노드 agent 가 재시작될 때 떠 있는 dfuse 의 동작: 계속 동작하는가, 새 컨테이너 열기만 실패하는가, `--multi-user` 자격 확인은 어떤가.
-2. dfuse 메모리 실측: 기본 캐시 설정에서 볼륨당 RSS. 이 값으로 Guaranteed 기본값을 정한다.
+1. ~~노드 agent 재시작 시 떠 있는 dfuse 의 동작~~ → 영향 없음(부록 A-1). 남은 것: agent 가 없는 동안 rank 장애나 풀 맵 변경이 겹치는 경우, verbs provider.
+2. ~~dfuse 메모리~~ → 큐 1개 기준 볼륨당 100~160 MiB, 큐 하나당 30~40 MiB 추가(부록 A-2). 남은 것: verbs provider 와 큰 노드에서의 기본 스레드 수.
 3. preStop 대기로 drain 순서 문제가 실제로 풀리는지. `kubectl drain` 과 클러스터 오토스케일러 둘 다 확인한다.
 4. `system-node-critical` 을 CSI 네임스페이스에서 쓸 수 있는지. 클러스터의 ResourceQuota 나 admission 설정에 따라 다르다.
 5. 대상 환경의 노드당 예상 볼륨 수와 `maxPods`.
@@ -174,10 +185,72 @@ e2e 에는 앞의 두 줄을 회귀 시험으로 넣는다. 지금 e2e 에는 �
 
 - dfuse 가 FUSE 세션 인계(fd 전달)를 지원할 때. 그러면 마운트 파드 업그레이드까지 무중단이 된다(후보 E).
 - DAOS 3.0 에서 클라이언트 구조가 바뀔 때.
-- 노드당 볼륨 수 때문에 볼륨별 파드가 맞지 않는 환경이 나올 때. 그때는 노드당 마운트 파드 하나에 dfuse 여러 개를 두는 방식을 비교한다.
+- 노드당 볼륨 수 때문에 볼륨별 파드가 맞지 않는 환경이 나올 때(`maxPods` 또는 메모리). 그때는 풀 단위 dfuse 와
+  노드당 마운트 파드 하나에 dfuse 여러 개를 두는 방식을 비교한다.
 
 ## 참고
 
 - ADR-csi-001(이 저장소), daos-operator ADR-002(hostNetwork), README "알려진 제한"
 - JuiceFS CSI: mount pod, smooth upgrade, 마운트 지점 자동 복구(HostToContainer)
 - Mountpoint for Amazon S3 CSI Driver v2: Mountpoint Pod
+
+## 부록 A. 사전 실측 (2026-11-27, 레인 B)
+
+**환경.** 레인 B 를 k8s-ready 로 되돌린 뒤 공개 차트 0.3.0 을 새로 설치했다.
+
+- 서버: exaci5-2a, 1 rank, kdev, `ofi+tcp`
+- 클라이언트 노드: exaci5-2b, 12코어, 24 GiB, Rocky 8.10, CRI-O
+- 노드 agent: `spec.clientAgent` 사용
+- 이미지: `daos-client:2.8.0-20261124-g47deeeda`
+
+이 ADR 의 구조를 손으로 만들었다.
+- **마운트 파드:** privileged, hostNetwork. 노드 agent 소켓을 hostPath 로 받고, `/var/lib/mp-test` 를 Bidirectional 로 걸어 그 아래에 `dfuse --multi-user` 를 띄운다.
+- **앱 파드:** 비특권, UID 1001. 같은 hostPath 를 `HostToContainer` 로 받는다.
+
+이 구성에서 앱 파드가 마운트를 보는 것, UID 1001 로 파일을 만들면 소유자가 1001 로 남는 것을 확인했다.
+
+### A-1. 노드 agent 를 재시작하거나 끈 동안 떠 있는 dfuse
+
+앱 파드에서 루프 두 개를 0.5초 간격으로 돌렸다.
+- 파일 하나를 계속 열어 둔 채 64 KiB 씩 덧붙이기
+- 매번 새 파일을 만들어 4 KiB 를 쓰고 다시 읽기
+
+| 상황 | agent 가 없던 시간 | 결과 |
+|---|---|---|
+| agent 파드 삭제(DaemonSet 이 재생성) | 약 2초 | 오류 0 |
+| `clientAgent.enabled=false` 뒤 다시 켬 | 약 20초 | 오류 0 |
+| 같은 조작, 5분 | 300초 | 오류 0(이 구간 루프 작업 약 1,200회) |
+
+- **전체 1,652회 작업에서 오류 0.** 열어 둔 파일의 크기는 성공한 쓰기 814회 × 64 KiB 와 정확히 같았다. dfuse 로그에도 오류가 없다.
+- **agent 가 없는 동안 새 dfuse 기동은 바로 실패했다.** `get_attach_info() failed to connect ... daos_agent.sock`, errno 111, 종료 코드 25 다.
+  소켓 파일은 hostPath 에 그대로 남아 있었다. agent 가 돌아온 뒤에는 같은 명령이 성공했다.
+- **결론:** dfuse 는 기동할 때만 agent 가 필요하다. 마운트 파드가 노드 agent 를 써도 agent 의 재시작이 실행 중인 작업을 끊지 않는다.
+
+### A-2. dfuse 메모리
+
+볼륨 하나를 대상으로 했다. 마운트 파드 cgroup 에는 dfuse 두 개(다른 볼륨 하나 포함)가 들어 있다.
+앱의 페이지 캐시는 앱 파드 cgroup 으로 잡혀, 마운트 파드 cgroup 의 cache 는 3 MiB 이하였다.
+
+| 단계(기본 설정, 스레드 14·큐 1) | dfuse RSS(MiB) |
+|---|---|
+| 마운트 직후 | 97 |
+| 4 GiB 순차 쓰기(164 MB/s) 뒤 | 100 |
+| 캐시 비운 뒤 4 GiB 순차 읽기(251 MB/s) 뒤 | 102 |
+| 4 KiB 파일 1만 개 생성 뒤 | 131 |
+| 1만 개 읽기·stat 뒤 | 135 |
+| 512 MiB × 8개 동시 쓰기 뒤 | 145 |
+| 8개 동시 읽기 뒤 | 156 |
+
+같은 볼륨을 `--thread-count`·`--eq-count` 를 바꿔 다시 마운트하고, 캐시를 비운 뒤 8개 동시 읽기를 했다.
+
+| 설정 | 스레드 | RSS(MiB) |
+|---|---|---|
+| 기본 | 14 | 111 |
+| `--thread-count=48 --eq-count=1` | 50 | 111 |
+| `--thread-count=16 --eq-count=8` | 18 | 400 |
+| `--thread-count=48 --eq-count=24` | 50 | 766 |
+
+- 메모리는 **이벤트 큐 수**가 정한다. 스레드는 비용이 거의 없다. 큐 하나당 약 30~40 MiB 다.
+- 기본 스레드 수는 코어 수를 따르는 것으로 보인다(12코어에서 14). 큰 노드에서도 메모리 기본값에는 영향이 작다.
+- 남은 측정: verbs provider(RDMA 등록 메모리)와 dfuse 캐시 옵션별 차이.
+
