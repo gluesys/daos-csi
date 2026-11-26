@@ -103,7 +103,10 @@ NodeStageVolume 1.06s(dfuse over ofi+verbs) → Publish → 쓰기·읽기 → U
 ## 알려진 제한 (Phase 2)
 - 노드 플러그인 재시작·업그레이드 중 그 노드의 DAOS PV I/O 가 끊긴다(FUSE). 상태 파일로 드라이버 쪽 dfuse 마운트는 다시 띄우지만,
   **이미 실행 중인 파드 안의 마운트는 돌아오지 않는다**(파드에 묶인 bind 가 죽은 FUSE 를 가리킨다). 그 노드의 DAOS PV 파드를 다시
-  만들어야 한다. 계획된 업그레이드는 DaemonSet `OnDelete` 로 노드마다 파드를 비운 뒤 노드 플러그인을 지운다. 근본 해결은 볼륨별 마운트
-  파드 분리(ADR-csi-001 재검토 조건).
+  만들어야 한다. 계획된 업그레이드는 DaemonSet `OnDelete` 로 노드마다 파드를 비운 뒤 노드 플러그인을 지운다.
+  **`--mount-mode=pod`(ADR-csi-002) 를 쓰면 이 제한이 없다.** 볼륨마다 마운트 파드(`daos-mnt-*`)가 dfuse 를 돌리므로,
+  노드 플러그인이 재시작·업그레이드돼도 마운트와 열린 파일이 그대로다. 노드 agent(DaosSystem `spec.clientAgent`) 가 필요하다
+  (`--mount-agent-dir`). 마운트 파드 자체(dfuse·DAOS 클라이언트)의 교체는 여전히 그 노드를 비워야 한다.
+  모드를 바꾸는 첫 교체도 한 번은 노드를 비워야 한다(process 모드의 dfuse 는 플러그인과 함께 끝난다).
 - 상류 DAOS 2.8 에서는 용량이 컨테이너가 아니라 풀에서 강제된다(확장판은 `spaceLimit`). `CreateVolume` 은 풀 free 보다 큰 요청만 거부한다.
 - 노드 플러그인은 hostNetwork·privileged·`/dev` 마운트(fabric, FUSE). RDMA 디바이스 플러그인 전환은 operator 와 함께.

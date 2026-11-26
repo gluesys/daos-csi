@@ -1,0 +1,403 @@
+/*
+SPDX-License-Identifier: Apache-2.0
+Copyright 2026 Gluesys Co., Ltd.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package driver
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
+)
+
+// Mount pod labels and annotations (ADR-csi-002).
+const (
+	LabelComponent   = "app.kubernetes.io/component"
+	LabelManagedBy   = "app.kubernetes.io/managed-by"
+	LabelMountNode   = "csi.daos.gluesys.com/node"
+	ComponentMount   = "mount"
+	AnnMountpoint    = "csi.daos.gluesys.com/mountpoint"
+	AnnMountSource   = "csi.daos.gluesys.com/source"
+	mountPodPrefix   = "daos-mnt-"
+	agentDirInPod    = "/var/run/daos_agent"
+	defaultPodWait   = 90 * time.Second
+	defaultPodMemory = "256Mi"
+	// perEQMemory is what one more dfuse event queue costs (ADR-csi-002 appendix A-2:
+	// 30~40 MiB each over ofi+tcp, rounded up).
+	perEQMemory = 40 << 20
+)
+
+// mountScript runs dfuse in the mount pod. It keeps dfuse up without a container
+// restart (a restart backs off for minutes) and clears the dead FUSE mount a
+// crashed dfuse leaves, so the volume comes back for new opens; on SIGTERM it
+// stops dfuse and unmounts. $1 is the mountpoint, the rest are dfuse arguments.
+const mountScript = `mp="$1"; shift
+pid=
+stop() { [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null && wait "$pid"; fusermount3 -u "$mp" 2>/dev/null; exit 0; }
+trap stop TERM INT
+while :; do
+  fusermount3 -uz "$mp" 2>/dev/null
+  mkdir -p "$mp"
+  dfuse "$@" &
+  pid=$!
+  wait "$pid"
+  echo "dfuse for $mp exited with $?; starting it again in 2s" >&2
+  pid=
+  sleep 2
+done
+`
+
+// PodRunner runs each volume's dfuse in its own pod on this node (ADR-csi-002), so
+// a restart or upgrade of the node plugin leaves the mounts -- and the files
+// workloads hold open on them -- alone. The pod shares StagingDir with the host
+// through Bidirectional propagation; the plugin sees the FUSE mount at the same
+// path and binds it into pods as before.
+type PodRunner struct {
+	Client    kubernetes.Interface
+	Namespace string // where mount pods live (the node plugin's namespace)
+	NodeName  string
+	Image     string
+	// StagingDir is the host directory holding the mounts; it is mounted at the
+	// same path in the mount pod and in the node plugin.
+	StagingDir string
+	// AgentDir is the host directory with the node agent's daos_agent.sock
+	// (DaosSystem spec.clientAgent).
+	AgentDir          string
+	Args              []string // extra dfuse flags
+	Memory            string   // memory request = limit; "" = 256Mi plus perEQMemory per extra --eq-count
+	PriorityClassName string
+	PullSecrets       []string
+	Mounter           Mounter
+	Timeout           time.Duration // how long Start waits for the mount; 0 = 90s
+
+	// stat is os.Stat, replaced in tests to produce ENOTCONN.
+	stat  func(string) (os.FileInfo, error)
+	mu    sync.Mutex
+	locks map[string]*sync.Mutex
+}
+
+func (r *PodRunner) lockFor(mountpoint string) *sync.Mutex {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.locks == nil {
+		r.locks = map[string]*sync.Mutex{}
+	}
+	l, ok := r.locks[mountpoint]
+	if !ok {
+		l = &sync.Mutex{}
+		r.locks[mountpoint] = l
+	}
+	return l
+}
+
+// PodName is the mount pod of mountpoint on this node.
+func (r *PodRunner) PodName(mountpoint string) string {
+	h := sha256.Sum256([]byte(r.NodeName + "\x00" + mountpoint))
+	return mountPodPrefix + hex.EncodeToString(h[:10])
+}
+
+// mounted reports a live FUSE mount at mountpoint: mounted, and not a dead one.
+func (r *PodRunner) mounted(mountpoint string) bool {
+	notMnt, err := r.Mounter.IsLikelyNotMountPoint(mountpoint)
+	if err != nil || notMnt {
+		return false
+	}
+	stat := r.stat
+	if stat == nil {
+		stat = os.Stat
+	}
+	_, err = stat(mountpoint)
+	return err == nil
+}
+
+func (r *PodRunner) Start(ctx context.Context, src FuseSource, mountpoint string) error {
+	l := r.lockFor(mountpoint)
+	l.Lock()
+	defer l.Unlock()
+	name := r.PodName(mountpoint)
+	pods := r.Client.CoreV1().Pods(r.Namespace)
+	pod, err := pods.Get(ctx, name, metav1.GetOptions{})
+	switch {
+	case apierrors.IsNotFound(err):
+		pod = nil
+	case err != nil:
+		return fmt.Errorf("get mount pod %s: %w", name, err)
+	}
+	if pod != nil && !r.reusable(pod, src) {
+		klog.InfoS("replacing mount pod", "pod", name, "phase", pod.Status.Phase, "source", pod.Annotations[AnnMountSource], "want", src.String())
+		if err := r.deleteAndWait(ctx, name); err != nil {
+			return err
+		}
+		pod = nil
+	}
+	if pod == nil {
+		spec, err := r.podSpec(name, src, mountpoint)
+		if err != nil {
+			return err
+		}
+		if _, err := pods.Create(ctx, spec, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+			return fmt.Errorf("create mount pod %s: %w", name, err)
+		}
+		klog.InfoS("created mount pod", "pod", name, "source", src.String(), "mountpoint", mountpoint)
+	} else if r.mounted(mountpoint) {
+		return nil // adopt: a plugin restart finds its mounts still serving
+	}
+	return r.waitMounted(ctx, name, mountpoint)
+}
+
+// reusable: the pod serves this source and can still come up.
+func (r *PodRunner) reusable(p *corev1.Pod, src FuseSource) bool {
+	if p.DeletionTimestamp != nil || p.Annotations[AnnMountSource] != src.String() {
+		return false
+	}
+	return p.Status.Phase != corev1.PodFailed && p.Status.Phase != corev1.PodSucceeded
+}
+
+func (r *PodRunner) waitMounted(ctx context.Context, name, mountpoint string) error {
+	wait := r.Timeout
+	if wait <= 0 {
+		wait = defaultPodWait
+	}
+	deadline := time.Now().Add(wait)
+	for {
+		if r.mounted(mountpoint) {
+			return nil
+		}
+		p, err := r.Client.CoreV1().Pods(r.Namespace).Get(ctx, name, metav1.GetOptions{})
+		if err == nil && (p.Status.Phase == corev1.PodFailed || p.Status.Phase == corev1.PodSucceeded) {
+			return fmt.Errorf("mount pod %s ended (%s) before mounting %s", name, p.Status.Phase, mountpoint)
+		}
+		if time.Now().After(deadline) {
+			// The pod is left in place: it may still be pulling its image or waiting
+			// for the node agent, and the next NodeStage adopts it.
+			return fmt.Errorf("mount pod %s did not mount %s within %s: %s", name, mountpoint, wait, podProblem(p, err))
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for mount pod %s: %w (%s)", name, ctx.Err(), podProblem(p, err))
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}
+
+// podProblem says why a mount pod is not serving yet, for the NodeStage error.
+func podProblem(p *corev1.Pod, err error) string {
+	if err != nil {
+		return err.Error()
+	}
+	var why []string
+	for _, cs := range p.Status.ContainerStatuses {
+		if w := cs.State.Waiting; w != nil {
+			why = append(why, strings.TrimSpace(w.Reason+" "+w.Message))
+		}
+		if cs.RestartCount > 0 {
+			why = append(why, fmt.Sprintf("restarted %d times", cs.RestartCount))
+		}
+	}
+	if len(why) == 0 {
+		why = append(why, "phase "+string(p.Status.Phase)+"; see its log (is the node agent running?)")
+	}
+	return strings.Join(why, "; ")
+}
+
+func (r *PodRunner) Stop(ctx context.Context, mountpoint string) error {
+	l := r.lockFor(mountpoint)
+	l.Lock()
+	defer l.Unlock()
+	if err := r.deleteAndWait(ctx, r.PodName(mountpoint)); err != nil {
+		return err
+	}
+	// The pod unmounts on SIGTERM. A mount still there has lost its dfuse (a
+	// process-mode mount from before the switch to pods, or a killed pod).
+	notMnt, err := r.Mounter.IsLikelyNotMountPoint(mountpoint)
+	if os.IsNotExist(err) || (err == nil && notMnt) {
+		return nil
+	}
+	if err := r.Mounter.Unmount(mountpoint); err != nil && !notMountedErr(err) {
+		return fmt.Errorf("unmount %s: %w", mountpoint, err)
+	}
+	return nil
+}
+
+func (r *PodRunner) deleteAndWait(ctx context.Context, name string) error {
+	pods := r.Client.CoreV1().Pods(r.Namespace)
+	err := pods.Delete(ctx, name, metav1.DeleteOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("delete mount pod %s: %w", name, err)
+	}
+	wait := r.Timeout
+	if wait <= 0 {
+		wait = defaultPodWait
+	}
+	deadline := time.Now().Add(wait)
+	for {
+		if _, err := pods.Get(ctx, name, metav1.GetOptions{}); apierrors.IsNotFound(err) {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("mount pod %s still terminating after %s", name, wait)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}
+
+// Running: the mount pod is up and its mount answers.
+func (r *PodRunner) Running(mountpoint string) bool {
+	p, err := r.Client.CoreV1().Pods(r.Namespace).Get(context.Background(), r.PodName(mountpoint), metav1.GetOptions{})
+	if err != nil || p.DeletionTimestamp != nil || p.Status.Phase != corev1.PodRunning {
+		return false
+	}
+	return r.mounted(mountpoint)
+}
+
+// MountPods lists this node's mount pods by the mountpoint they serve.
+func (r *PodRunner) MountPods(ctx context.Context) (map[string]string, error) {
+	sel := fmt.Sprintf("%s=%s,%s=%s", LabelComponent, ComponentMount, LabelMountNode, r.NodeName)
+	l, err := r.Client.CoreV1().Pods(r.Namespace).List(ctx, metav1.ListOptions{LabelSelector: sel})
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]string{}
+	for _, p := range l.Items {
+		out[p.Annotations[AnnMountpoint]] = p.Name
+	}
+	return out, nil
+}
+
+// DeletePod removes a mount pod (orphan cleanup).
+func (r *PodRunner) DeletePod(ctx context.Context, name string) error {
+	err := r.Client.CoreV1().Pods(r.Namespace).Delete(ctx, name, metav1.DeleteOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	return err
+}
+
+// MountMemory is the mount pod's memory request and limit: dfuse memory follows
+// its event queue count, not its thread count (ADR-csi-002 appendix A-2).
+func MountMemory(args []string, override string) (resource.Quantity, error) {
+	if override != "" {
+		return resource.ParseQuantity(override)
+	}
+	q := resource.MustParse(defaultPodMemory)
+	if eq := eqCount(args); eq > 1 {
+		q.Add(*resource.NewQuantity(int64(eq-1)*perEQMemory, resource.BinarySI))
+	}
+	return q, nil
+}
+
+// eqCount reads --eq-count / -e from dfuse arguments (default 1).
+func eqCount(args []string) int {
+	for i, a := range args {
+		var v string
+		switch {
+		case strings.HasPrefix(a, "--eq-count="):
+			v = strings.TrimPrefix(a, "--eq-count=")
+		case (a == "--eq-count" || a == "-e") && i+1 < len(args):
+			v = args[i+1]
+		case strings.HasPrefix(a, "-e") && len(a) > 2 && !strings.HasPrefix(a, "--"):
+			v = a[2:]
+		default:
+			continue
+		}
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 1
+}
+
+func (r *PodRunner) podSpec(name string, src FuseSource, mountpoint string) (*corev1.Pod, error) {
+	mem, err := MountMemory(r.Args, r.Memory)
+	if err != nil {
+		return nil, fmt.Errorf("mount pod memory: %w", err)
+	}
+	args := []string{"--pool", src.Pool, "--container", src.Container, "--mountpoint", mountpoint, "--foreground"}
+	if src.SnapEpoch != "" {
+		args = append(args, "--snap-epoch", src.SnapEpoch)
+	}
+	args = append(args, r.Args...)
+	bidir, hostDir, dir := corev1.MountPropagationBidirectional, corev1.HostPathDirectoryOrCreate, corev1.HostPathDirectory
+	var secrets []corev1.LocalObjectReference
+	for _, s := range r.PullSecrets {
+		secrets = append(secrets, corev1.LocalObjectReference{Name: s})
+	}
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: r.Namespace,
+			Labels:      map[string]string{LabelComponent: ComponentMount, LabelManagedBy: "daos-csi", LabelMountNode: r.NodeName},
+			Annotations: map[string]string{AnnMountpoint: mountpoint, AnnMountSource: src.String()},
+		},
+		Spec: corev1.PodSpec{
+			NodeName:          r.NodeName, // no scheduler: it must run here, and at once
+			HostNetwork:       true,       // DAOS clients need the host network (operator ADR-002)
+			DNSPolicy:         corev1.DNSClusterFirstWithHostNet,
+			RestartPolicy:     corev1.RestartPolicyAlways,
+			PriorityClassName: r.PriorityClassName,
+			ImagePullSecrets:  secrets,
+			// stay on the node whatever its taints: the mount serves pods already running there
+			Tolerations:                   []corev1.Toleration{{Operator: corev1.TolerationOpExists}},
+			TerminationGracePeriodSeconds: ptr.To(int64(30)),
+			EnableServiceLinks:            ptr.To(false),
+			AutomountServiceAccountToken:  ptr.To(false),
+			Containers: []corev1.Container{{
+				Name:    "dfuse",
+				Image:   r.Image,
+				Command: append([]string{"/bin/sh", "-c", mountScript, "dfuse-mount", mountpoint}, args...),
+				Env:     []corev1.EnvVar{{Name: "DAOS_AGENT_DRPC_DIR", Value: agentDirInPod}},
+				// Bidirectional propagation and /dev/fuse need it
+				SecurityContext: &corev1.SecurityContext{Privileged: ptr.To(true)},
+				Resources: corev1.ResourceRequirements{
+					// memory request = limit; CPU is requested but not capped, a CPU
+					// limit would throttle the volume's I/O
+					Requests: corev1.ResourceList{corev1.ResourceMemory: mem, corev1.ResourceCPU: resource.MustParse("100m")},
+					Limits:   corev1.ResourceList{corev1.ResourceMemory: mem},
+				},
+				VolumeMounts: []corev1.VolumeMount{
+					{Name: "staging", MountPath: r.StagingDir, MountPropagation: &bidir},
+					{Name: "agent", MountPath: agentDirInPod},
+					{Name: "dev", MountPath: "/dev"},
+				},
+			}},
+			Volumes: []corev1.Volume{
+				{Name: "staging", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: r.StagingDir, Type: &hostDir}}},
+				{Name: "agent", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: r.AgentDir, Type: &dir}}},
+				{Name: "dev", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/dev", Type: &dir}}},
+			},
+		},
+	}, nil
+}

@@ -29,6 +29,7 @@ import (
 	"syscall"
 
 	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/klog/v2"
@@ -48,6 +49,13 @@ func main() {
 		stagingDir = flag.String("staging-dir", "/var/lib/daos-csi", "host dir for dfuse mounts and state (node mode)")
 		kubeletDir = flag.String("kubelet-dir", "/var/lib/kubelet", "kubelet root as mounted in this container; recovery sweeps its CSI staging binds (node mode)")
 		dfuseArgs  = flag.String("dfuse-args", "", "extra dfuse flags, comma separated (e.g. --disable-caching)")
+		mountMode  = flag.String("mount-mode", "process", "process: dfuse runs inside this plugin; pod: one mount pod per volume (ADR-csi-002)")
+		mountImage = flag.String("mount-image", "", "daos-client image for mount pods (mount-mode pod)")
+		mountNS    = flag.String("mount-namespace", os.Getenv("POD_NAMESPACE"), "namespace for mount pods (mount-mode pod)")
+		agentDir   = flag.String("mount-agent-dir", "", "host directory with the node agent's daos_agent.sock (mount-mode pod)")
+		mountMem   = flag.String("mount-memory", "", "mount pod memory request and limit (default 256Mi + 40Mi per extra --eq-count)")
+		mountPrio  = flag.String("mount-priority-class", "system-node-critical", "mount pod priority class")
+		pullSecret = flag.String("mount-pull-secrets", "", "image pull secrets for mount pods, comma separated")
 	)
 	flag.Parse()
 	cfg := driver.Config{Name: *name, NodeID: *nodeID, Mode: driver.Mode(*mode), Endpoint: *endpoint, Namespace: *namespace, StagingDir: *stagingDir, KubeletDir: *kubeletDir}
@@ -72,7 +80,33 @@ func main() {
 			extra = strings.Split(*dfuseArgs, ",")
 		}
 		cfg.Mounter = m
-		cfg.Fuse = driver.NewDfuseRunner(m, extra...)
+		switch *mountMode {
+		case "process":
+			cfg.Fuse = driver.NewDfuseRunner(m, extra...)
+		case "pod":
+			if *mountImage == "" || *mountNS == "" || *agentDir == "" {
+				klog.Fatal("--mount-mode=pod needs --mount-image, --mount-namespace (or POD_NAMESPACE) and --mount-agent-dir")
+			}
+			rc, err := restConfig(*kubeconfig)
+			if err != nil {
+				klog.Fatalf("kubernetes config: %v", err)
+			}
+			cs, err := kubernetes.NewForConfig(rc)
+			if err != nil {
+				klog.Fatalf("kubernetes client: %v", err)
+			}
+			var secrets []string
+			if *pullSecret != "" {
+				secrets = strings.Split(*pullSecret, ",")
+			}
+			if _, err := driver.MountMemory(extra, *mountMem); err != nil {
+				klog.Fatalf("--mount-memory: %v", err)
+			}
+			cfg.Fuse = &driver.PodRunner{Client: cs, Namespace: *mountNS, NodeName: *nodeID, Image: *mountImage, StagingDir: *stagingDir,
+				AgentDir: *agentDir, Args: extra, Memory: *mountMem, PriorityClassName: *mountPrio, PullSecrets: secrets, Mounter: m}
+		default:
+			klog.Fatalf("--mount-mode must be process or pod, not %q", *mountMode)
+		}
 	}
 	d, err := driver.New(cfg)
 	if err != nil {

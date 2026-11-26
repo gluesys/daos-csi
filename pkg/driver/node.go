@@ -124,6 +124,11 @@ func (d *Driver) recoverMounts(ctx context.Context) error {
 	if err := d.sweepDeadGlobalMounts(); err != nil {
 		errs = append(errs, "sweep: "+err.Error())
 	}
+	if pl, ok := d.cfg.Fuse.(mountPodLister); ok {
+		if err := d.removeOrphanMountPods(ctx, pl, states); err != nil {
+			errs = append(errs, "mount pods: "+err.Error())
+		}
+	}
 	if len(states) > 0 {
 		// the agent is a native sidecar: started before us, not necessarily
 		// listening yet. The dmg/daos Jobs wait for the socket the same way.
@@ -506,6 +511,40 @@ func (d *Driver) unbind(dst string) error {
 	}
 	if err := os.Remove(dst); err != nil && !os.IsNotExist(err) {
 		return err
+	}
+	return nil
+}
+
+// mountPodLister is the part of PodRunner orphan cleanup needs.
+type mountPodLister interface {
+	MountPods(ctx context.Context) (map[string]string, error)
+	DeletePod(ctx context.Context, name string) error
+}
+
+// removeOrphanMountPods deletes this node's mount pods that no staged volume
+// owns: a NodeStage that failed after creating one, or a NodeUnstage cut short.
+// A volume is staged exactly when its state file exists.
+func (d *Driver) removeOrphanMountPods(ctx context.Context, pl mountPodLister, states []*volumeState) error {
+	pods, err := pl.MountPods(ctx)
+	if err != nil {
+		return err
+	}
+	owned := map[string]bool{}
+	for _, s := range states {
+		owned[s.Mount] = true
+	}
+	var errs []string
+	for mp, name := range pods {
+		if owned[mp] {
+			continue
+		}
+		klog.InfoS("removing orphan mount pod", "pod", name, "mountpoint", mp)
+		if err := pl.DeletePod(ctx, name); err != nil {
+			errs = append(errs, name+": "+err.Error())
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("%s", strings.Join(errs, "; "))
 	}
 	return nil
 }
