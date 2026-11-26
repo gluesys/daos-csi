@@ -32,6 +32,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
@@ -49,6 +50,7 @@ const (
 	agentDirInPod    = "/var/run/daos_agent"
 	defaultPodWait   = 90 * time.Second
 	defaultPodMemory = "256Mi"
+	defaultAPIWait   = 15 * time.Second
 	// perEQMemory is what one more dfuse event queue costs (ADR-csi-002 appendix A-2:
 	// 30~40 MiB each over ofi+tcp, rounded up).
 	perEQMemory = 40 << 20
@@ -96,6 +98,13 @@ type PodRunner struct {
 	PullSecrets       []string
 	Mounter           Mounter
 	Timeout           time.Duration // how long Start waits for the mount; 0 = 90s
+	// APITimeout bounds each API call made without a caller deadline (Running,
+	// recovery's listing); 0 = 15s. A stuck API server must not keep the plugin
+	// from serving or a publish handler waiting forever.
+	APITimeout time.Duration
+
+	// nodeUID: the Node owns every mount pod (see podSpec); looked up once.
+	nodeUID types.UID
 
 	// stat is os.Stat, replaced in tests to produce ENOTCONN.
 	stat  func(string) (os.FileInfo, error)
@@ -158,7 +167,11 @@ func (r *PodRunner) Start(ctx context.Context, src FuseSource, mountpoint string
 		pod = nil
 	}
 	if pod == nil {
-		spec, err := r.podSpec(name, src, mountpoint)
+		owner, err := r.ownerNode(ctx)
+		if err != nil {
+			return err
+		}
+		spec, err := r.podSpec(name, src, mountpoint, owner)
 		if err != nil {
 			return err
 		}
@@ -277,7 +290,9 @@ func (r *PodRunner) deleteAndWait(ctx context.Context, name string) error {
 
 // Running: the mount pod is up and its mount answers.
 func (r *PodRunner) Running(mountpoint string) bool {
-	p, err := r.Client.CoreV1().Pods(r.Namespace).Get(context.Background(), r.PodName(mountpoint), metav1.GetOptions{})
+	ctx, cancel := r.apiContext(context.Background())
+	defer cancel()
+	p, err := r.Client.CoreV1().Pods(r.Namespace).Get(ctx, r.PodName(mountpoint), metav1.GetOptions{})
 	if err != nil || p.DeletionTimestamp != nil || p.Status.Phase != corev1.PodRunning {
 		return false
 	}
@@ -286,7 +301,9 @@ func (r *PodRunner) Running(mountpoint string) bool {
 
 // MountPods lists this node's mount pods by the mountpoint they serve.
 func (r *PodRunner) MountPods(ctx context.Context) (map[string]string, error) {
-	sel := fmt.Sprintf("%s=%s,%s=%s", LabelComponent, ComponentMount, LabelMountNode, r.NodeName)
+	ctx, cancel := r.apiContext(ctx)
+	defer cancel()
+	sel := fmt.Sprintf("%s=%s,%s=%s", LabelComponent, ComponentMount, LabelMountNode, nodeLabelValue(r.NodeName))
 	l, err := r.Client.CoreV1().Pods(r.Namespace).List(ctx, metav1.ListOptions{LabelSelector: sel})
 	if err != nil {
 		return nil, err
@@ -300,11 +317,55 @@ func (r *PodRunner) MountPods(ctx context.Context) (map[string]string, error) {
 
 // DeletePod removes a mount pod (orphan cleanup).
 func (r *PodRunner) DeletePod(ctx context.Context, name string) error {
+	ctx, cancel := r.apiContext(ctx)
+	defer cancel()
 	err := r.Client.CoreV1().Pods(r.Namespace).Delete(ctx, name, metav1.DeleteOptions{})
 	if apierrors.IsNotFound(err) {
 		return nil
 	}
 	return err
+}
+
+// apiContext bounds one API call by APITimeout unless the caller's deadline is sooner.
+func (r *PodRunner) apiContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	wait := r.APITimeout
+	if wait <= 0 {
+		wait = defaultAPIWait
+	}
+	return context.WithTimeout(ctx, wait)
+}
+
+// nodeLabelValue is the node name as a label value. Node names are DNS
+// subdomains of up to 253 characters, label values at most 63: a longer name is
+// replaced by a hash (spec.nodeName keeps the full name).
+func nodeLabelValue(node string) string {
+	if len(node) <= 63 {
+		return node
+	}
+	h := sha256.Sum256([]byte(node))
+	return "h-" + hex.EncodeToString(h[:20])
+}
+
+// ownerNode returns the Node's UID, looked up once. The Node owns the mount pods:
+// kubectl drain evicts pods with a controller and refuses bare ones without
+// --force, and deleting the Node collects its mount pods.
+func (r *PodRunner) ownerNode(ctx context.Context) (types.UID, error) {
+	r.mu.Lock()
+	uid := r.nodeUID
+	r.mu.Unlock()
+	if uid != "" {
+		return uid, nil
+	}
+	ctx, cancel := r.apiContext(ctx)
+	defer cancel()
+	n, err := r.Client.CoreV1().Nodes().Get(ctx, r.NodeName, metav1.GetOptions{})
+	if err != nil {
+		return "", fmt.Errorf("get node %s (owner of its mount pods): %w", r.NodeName, err)
+	}
+	r.mu.Lock()
+	r.nodeUID = n.UID
+	r.mu.Unlock()
+	return n.UID, nil
 }
 
 // MountMemory is the mount pod's memory request and limit: dfuse memory follows
@@ -341,7 +402,7 @@ func eqCount(args []string) int {
 	return 1
 }
 
-func (r *PodRunner) podSpec(name string, src FuseSource, mountpoint string) (*corev1.Pod, error) {
+func (r *PodRunner) podSpec(name string, src FuseSource, mountpoint string, owner types.UID) (*corev1.Pod, error) {
 	mem, err := MountMemory(r.Args, r.Memory)
 	if err != nil {
 		return nil, fmt.Errorf("mount pod memory: %w", err)
@@ -359,8 +420,9 @@ func (r *PodRunner) podSpec(name string, src FuseSource, mountpoint string) (*co
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: name, Namespace: r.Namespace,
-			Labels:      map[string]string{LabelComponent: ComponentMount, LabelManagedBy: "daos-csi", LabelMountNode: r.NodeName},
-			Annotations: map[string]string{AnnMountpoint: mountpoint, AnnMountSource: src.String()},
+			Labels:          map[string]string{LabelComponent: ComponentMount, LabelManagedBy: "daos-csi", LabelMountNode: nodeLabelValue(r.NodeName)},
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Node", Name: r.NodeName, UID: owner, Controller: ptr.To(true)}},
+			Annotations:     map[string]string{AnnMountpoint: mountpoint, AnnMountSource: src.String()},
 		},
 		Spec: corev1.PodSpec{
 			NodeName:          r.NodeName, // no scheduler: it must run here, and at once

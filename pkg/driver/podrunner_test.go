@@ -19,6 +19,8 @@ package driver
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,11 +31,14 @@ import (
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 )
 
 func newTestPodRunner(mounts *fakeMounts, args ...string) (*PodRunner, *fake.Clientset) {
-	cs := fake.NewSimpleClientset()
+	cs := fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", UID: "node-a-uid"}})
 	return &PodRunner{Client: cs, Namespace: "daos-system", NodeName: "node-a", Image: "daos-client:test",
 		StagingDir: "/var/lib/daos-csi", AgentDir: "/var/run/daos-operator/agent/daos", Args: args,
 		PriorityClassName: "system-node-critical", Mounter: mounts, Timeout: time.Second,
@@ -305,5 +310,147 @@ func TestRecoveryInPodModeAdoptsAndRemovesOrphans(t *testing.T) {
 	}
 	if _, err := cs.CoreV1().Pods("daos-system").Get(ctx, r.PodName(orphan), metav1.GetOptions{}); err == nil {
 		t.Fatal("the orphan pod must be removed")
+	}
+}
+
+// kubectl drain refuses pods without a controller unless --force; the Node as
+// controller lets it evict mount pods, and deleting the Node collects them.
+func TestMountPodIsOwnedByItsNode(t *testing.T) {
+	ctx := context.Background()
+	mounts := newFakeMounts()
+	r, cs := newTestPodRunner(mounts)
+	mp := "/var/lib/daos-csi/mounts/pvc-1"
+	mounts.mounts[mp] = "dfuse"
+	if err := r.Start(ctx, FuseSource{Pool: "pu", Container: "cu"}, mp); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := cs.CoreV1().Pods("daos-system").Get(ctx, r.PodName(mp), metav1.GetOptions{})
+	c := metav1.GetControllerOf(p)
+	if c == nil || c.Kind != "Node" || c.Name != "node-a" || c.UID != "node-a-uid" {
+		t.Fatalf("the Node must be the mount pod's controller: %+v", p.OwnerReferences)
+	}
+	// no Node, no pod: a pod without an owner would block drain later
+	r2, _ := newTestPodRunner(mounts)
+	r2.NodeName = "node-missing"
+	if err := r2.Start(ctx, FuseSource{Pool: "pu", Container: "cu"}, "/var/lib/daos-csi/mounts/pvc-2"); err == nil {
+		t.Fatal("a mount pod must not be created without its Node owner")
+	}
+}
+
+// Node names may be up to 253 characters, label values at most 63.
+func TestLongNodeNameStaysValid(t *testing.T) {
+	ctx := context.Background()
+	long := "gpu-node-0001.rack-17.row-b.hall-3.datacenter.supercomputer.example.ac.kr"
+	if len(long) <= 63 {
+		t.Fatal("test name too short")
+	}
+	mounts := newFakeMounts()
+	cs := fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: long, UID: "u"}})
+	r := &PodRunner{Client: cs, Namespace: "daos-system", NodeName: long, Image: "i", StagingDir: "/var/lib/daos-csi", AgentDir: "/a",
+		Mounter: mounts, Timeout: time.Second, stat: func(string) (os.FileInfo, error) { return nil, nil }}
+	mp := "/var/lib/daos-csi/mounts/pvc-1"
+	mounts.mounts[mp] = "dfuse"
+	if err := r.Start(ctx, FuseSource{Pool: "pu", Container: "cu"}, mp); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := cs.CoreV1().Pods("daos-system").Get(ctx, r.PodName(mp), metav1.GetOptions{})
+	if p.Spec.NodeName != long {
+		t.Fatalf("spec.nodeName must keep the full name: %q", p.Spec.NodeName)
+	}
+	for k, v := range p.Labels {
+		if errs := validation.IsValidLabelValue(v); len(errs) > 0 {
+			t.Fatalf("label %s=%q is invalid: %v", k, v, errs)
+		}
+	}
+	// another node's pod must not be listed
+	other := &PodRunner{Client: cs, Namespace: "daos-system", NodeName: "node-b"}
+	if got, _ := other.MountPods(ctx); len(got) != 0 {
+		t.Fatalf("node-b must not see %s's pods: %v", long, got)
+	}
+	if got, err := r.MountPods(ctx); err != nil || got[mp] != p.Name {
+		t.Fatalf("the long-named node must find its pod: %v %v", got, err)
+	}
+}
+
+// A state file that cannot be read is unknown ownership: the pod may serve running
+// workloads, so recovery reports it and leaves it; a real orphan still goes. So
+// does a pod whose mount is still bound into a pod, whatever the state says.
+func TestRecoveryLeavesPodsItCannotProveOrphaned(t *testing.T) {
+	ctx := context.Background()
+	mounts := newFakeMounts()
+	r, cs := newTestPodRunner(mounts)
+	stagingDir := t.TempDir()
+	kubelet := t.TempDir()
+	r.StagingDir = stagingDir
+	d, _ := New(Config{Endpoint: "unix:///tmp/x.sock", NodeID: "node-a", Containers: newFakeCRs(), Namespace: "n", Mounter: mounts, Fuse: r,
+		StagingDir: stagingDir, KubeletDir: kubelet})
+	broken, orphan, bound := d.stagePath("pvc-broken"), d.stagePath("pvc-orphan"), d.stagePath("pvc-bound")
+	for _, mp := range []string{broken, orphan, bound} {
+		mounts.mounts[mp] = "dfuse"
+		if err := r.Start(ctx, FuseSource{Pool: "pu", Container: filepath.Base(mp)}, mp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(stagingDir, "state"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(d.statePath("pvc-broken"), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// mountinfo: pvc-bound's dfuse (0:61) is also bound into a pod's volume dir
+	mi := filepath.Join(t.TempDir(), "mountinfo")
+	lines := "100 1 0:61 / " + bound + " rw - fuse.daos dfuse rw\n" +
+		"101 1 0:61 / " + kubelet + "/pods/abc/volumes/kubernetes.io~csi/pvc-bound/mount rw - fuse.daos dfuse rw\n" +
+		"102 1 0:62 / " + orphan + " rw - fuse.daos dfuse rw\n"
+	if err := os.WriteFile(mi, []byte(lines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d.mountinfo = mi
+	err := d.recoverMounts(ctx)
+	if err == nil || !strings.Contains(err.Error(), "pvc-broken") || !strings.Contains(err.Error(), "bound into pods") {
+		t.Fatalf("recovery must report the unreadable state and the bound pod: %v", err)
+	}
+	get := func(mp string) error {
+		_, err := cs.CoreV1().Pods("daos-system").Get(ctx, r.PodName(mp), metav1.GetOptions{})
+		return err
+	}
+	if get(broken) != nil {
+		t.Fatal("a pod whose state file cannot be read must stay")
+	}
+	if get(bound) != nil {
+		t.Fatal("a pod whose mount is bound into pods must stay")
+	}
+	if get(orphan) == nil {
+		t.Fatal("the real orphan must be removed")
+	}
+}
+
+// An API server that never answers must not hold Running (a publish) or the
+// recovery listing (and so the CSI service) beyond APITimeout.
+func TestPodRunnerAPICallsAreBounded(t *testing.T) {
+	block := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-block:
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+	defer close(block)
+	cs, err := kubernetes.NewForConfig(&rest.Config{Host: srv.URL}) // no client-side timeout at all
+	if err != nil {
+		t.Fatal(err)
+	}
+	mounts := newFakeMounts()
+	r := &PodRunner{Client: cs, Namespace: "daos-system", NodeName: "node-a", Mounter: mounts, APITimeout: 200 * time.Millisecond}
+	start := time.Now()
+	if r.Running("/var/lib/daos-csi/mounts/pvc-1") {
+		t.Fatal("no answer is not running")
+	}
+	if _, err := r.MountPods(context.Background()); err == nil {
+		t.Fatal("listing must fail when the API does not answer")
+	}
+	if el := time.Since(start); el > 3*time.Second {
+		t.Fatalf("API calls must be bounded by APITimeout: took %s", el)
 	}
 }

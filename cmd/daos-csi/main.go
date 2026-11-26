@@ -27,6 +27,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
@@ -91,6 +92,9 @@ func main() {
 			if err != nil {
 				klog.Fatalf("kubernetes config: %v", err)
 			}
+			// a finite request timeout: a stuck API server must not hold recovery (and so
+			// the CSI service) or a publish handler forever
+			rc.Timeout = 30 * time.Second
 			cs, err := kubernetes.NewForConfig(rc)
 			if err != nil {
 				klog.Fatalf("kubernetes client: %v", err)
