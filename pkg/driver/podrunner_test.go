@@ -19,6 +19,7 @@ package driver
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -31,10 +32,12 @@ import (
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 func newTestPodRunner(mounts *fakeMounts, args ...string) (*PodRunner, *fake.Clientset) {
@@ -591,4 +594,55 @@ func restartedDriver(d *Driver, r *PodRunner) *Driver {
 		Fuse: restarted(r), StagingDir: d.cfg.StagingDir, KubeletDir: d.cfg.KubeletDir})
 	d2.mountinfo = d.mountinfo
 	return d2
+}
+
+// A plugin restart between an orphan's pod deletion and the background cleanup
+// leaves a directory no pod lists any more: the next recovery removes it, and
+// leaves alone what is mounted, not empty, or still has its mount pod.
+func TestRecoveryRemovesStrayMountDirs(t *testing.T) {
+	ctx := context.Background()
+	mounts := newFakeMounts()
+	r, cs := newTestPodRunner(mounts)
+	stagingDir := t.TempDir()
+	r.StagingDir = stagingDir
+	d, _ := New(Config{Endpoint: "unix:///tmp/x.sock", NodeID: "node-a", Containers: newFakeCRs(), Namespace: "n", Mounter: mounts, Fuse: r,
+		StagingDir: stagingDir, KubeletDir: t.TempDir()})
+	d.mountinfo = filepath.Join(t.TempDir(), "none")
+	stray, mounted, full, terminating := d.stagePath("pvc-stray"), d.stagePath("pvc-mounted"), d.stagePath("pvc-full"), d.stagePath("pvc-term")
+	for _, mp := range []string{stray, mounted, full, terminating} {
+		if err := os.MkdirAll(mp, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(full, "left"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mounts.mounts[mounted] = "dfuse"
+	// pvc-term: its pod is still listed (terminating); the sweep leaves it to the orphan path
+	mounts.mounts[terminating] = "dfuse"
+	if err := r.Start(ctx, FuseSource{Pool: "pu", Container: "term"}, terminating); err != nil {
+		t.Fatal(err)
+	}
+	delete(mounts.mounts, terminating)
+	var swept []string
+	cs.PrependReactor("delete", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		// the sweep runs right after the orphan loop: the pod is not gone yet
+		_, err := os.Stat(terminating)
+		swept = append(swept, fmt.Sprint(err == nil))
+		return true, nil, nil
+	})
+	if err := restartedDriver(d, r).recoverMounts(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(stray); !os.IsNotExist(err) {
+		t.Fatalf("the stray directory must be removed: %v", err)
+	}
+	for _, mp := range []string{mounted, full, terminating} {
+		if _, err := os.Stat(mp); err != nil {
+			t.Fatalf("%s must stay: %v", mp, err)
+		}
+	}
+	if len(swept) != 1 || swept[0] != "true" {
+		t.Fatalf("the terminating orphan's pod must be deleted again (cleanup restarted), its directory kept meanwhile: %v", swept)
+	}
 }
