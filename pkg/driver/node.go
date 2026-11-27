@@ -103,6 +103,9 @@ func (d *Driver) recoverMounts(ctx context.Context) error {
 	// previous version may still have left binds behind, so the sweep runs anyway
 	var states []*volumeState
 	var errs []string
+	// mountpoints whose volume is staged, including those whose state file cannot
+	// be read: an unreadable record is unknown ownership, not no ownership
+	owned := map[string]bool{}
 	for _, e := range entries {
 		if !strings.HasSuffix(e.Name(), ".json") {
 			continue
@@ -110,8 +113,10 @@ func (d *Driver) recoverMounts(ctx context.Context) error {
 		s, err := d.loadState(strings.TrimSuffix(e.Name(), ".json"))
 		if err != nil {
 			errs = append(errs, e.Name()+": "+err.Error())
+			owned[filepath.Join(d.cfg.StagingDir, "mounts", strings.TrimSuffix(e.Name(), ".json"))] = true
 			continue
 		}
+		owned[s.Mount] = true
 		states = append(states, s)
 		if s.StagingTarget != "" {
 			if err := d.clearDeadMount(s.StagingTarget); err != nil {
@@ -123,6 +128,11 @@ func (d *Driver) recoverMounts(ctx context.Context) error {
 	// bind is; kubelet's layout does. Sweep this driver's directory as well.
 	if err := d.sweepDeadGlobalMounts(); err != nil {
 		errs = append(errs, "sweep: "+err.Error())
+	}
+	if pl, ok := d.cfg.Fuse.(mountPodLister); ok {
+		if err := d.removeOrphanMountPods(ctx, pl, owned); err != nil {
+			errs = append(errs, "mount pods: "+err.Error())
+		}
 	}
 	if len(states) > 0 {
 		// the agent is a native sidecar: started before us, not necessarily
@@ -508,4 +518,77 @@ func (d *Driver) unbind(dst string) error {
 		return err
 	}
 	return nil
+}
+
+// mountPodLister is the part of PodRunner orphan cleanup needs.
+type mountPodLister interface {
+	MountPods(ctx context.Context) (map[string]string, error)
+	DeletePod(ctx context.Context, name string) error
+}
+
+// removeOrphanMountPods deletes this node's mount pods that no staged volume
+// owns: a NodeStage that failed after creating one, or a NodeUnstage cut short.
+// A volume is staged exactly when its state file exists. A pod whose mount is
+// still bound into a pod under kubelet's directory is in use whatever the state
+// says, and is left alone.
+func (d *Driver) removeOrphanMountPods(ctx context.Context, pl mountPodLister, owned map[string]bool) error {
+	pods, err := pl.MountPods(ctx)
+	if err != nil {
+		return err
+	}
+	var errs []string
+	for mp, name := range pods {
+		if owned[mp] {
+			continue
+		}
+		if d.boundIntoPods(mp) {
+			errs = append(errs, fmt.Sprintf("%s: no state for %s but its mount is bound into pods; left in place", name, mp))
+			continue
+		}
+		klog.InfoS("removing orphan mount pod", "pod", name, "mountpoint", mp)
+		if err := pl.DeletePod(ctx, name); err != nil {
+			errs = append(errs, name+": "+err.Error())
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("%s", strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+// boundIntoPods reports whether the mount at mp is also mounted somewhere under
+// kubelet's directory (a pod's volume bind): same device in mountinfo(5). An
+// unreadable mountinfo counts as bound, so nothing is deleted on a guess.
+func (d *Driver) boundIntoPods(mp string) bool {
+	f, err := os.Open(d.mountinfo)
+	if err != nil {
+		return !os.IsNotExist(err)
+	}
+	defer f.Close()
+	type ent struct{ dev, at string }
+	var all []ent
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 5 {
+			continue
+		}
+		all = append(all, ent{fields[2], strings.ReplaceAll(fields[4], `\040`, " ")})
+	}
+	dev := ""
+	for _, e := range all {
+		if e.at == mp {
+			dev = e.dev
+		}
+	}
+	if dev == "" {
+		return false
+	}
+	prefix := strings.TrimSuffix(d.cfg.KubeletDir, "/") + "/"
+	for _, e := range all {
+		if e.dev == dev && strings.HasPrefix(e.at, prefix) {
+			return true
+		}
+	}
+	return false
 }

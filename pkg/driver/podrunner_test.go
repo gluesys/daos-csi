@@ -1,0 +1,524 @@
+/*
+SPDX-License-Identifier: Apache-2.0
+Copyright 2026 Gluesys Co., Ltd.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package driver
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/container-storage-interface/spec/lib/go/csi"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
+)
+
+func newTestPodRunner(mounts *fakeMounts, args ...string) (*PodRunner, *fake.Clientset) {
+	cs := fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", UID: "node-a-uid"}})
+	return &PodRunner{Client: cs, Namespace: "daos-system", NodeName: "node-a", Image: "daos-client:test",
+		StagingDir: "/var/lib/daos-csi", AgentDir: "/var/run/daos-operator/agent/daos", Args: args,
+		PriorityClassName: "system-node-critical", Mounter: mounts, Timeout: time.Second,
+		stat: func(string) (os.FileInfo, error) { return nil, nil }}, cs // mount points are fake: only ENOTCONN matters
+}
+
+// restarted is the runner a new plugin process builds: same settings, no memory.
+func restarted(r *PodRunner) *PodRunner {
+	return &PodRunner{Client: r.Client, Namespace: r.Namespace, NodeName: r.NodeName, Image: r.Image, StagingDir: r.StagingDir,
+		AgentDir: r.AgentDir, Args: r.Args, Memory: r.Memory, PriorityClassName: r.PriorityClassName, Mounter: r.Mounter, Timeout: r.Timeout, stat: r.stat}
+}
+
+func countActions(cs *fake.Clientset, verb string) int {
+	n := 0
+	for _, a := range cs.Actions() {
+		if a.GetVerb() == verb && a.GetResource().Resource == "pods" {
+			n++
+		}
+	}
+	return n
+}
+
+func TestPodRunnerCreatesAMountPodShapedByTheADR(t *testing.T) {
+	ctx := context.Background()
+	mounts := newFakeMounts()
+	r, cs := newTestPodRunner(mounts, "--multi-user")
+	mp := "/var/lib/daos-csi/mounts/pvc-1"
+	mounts.mounts[mp] = "dfuse" // the pod mounts at once
+	if err := r.Start(ctx, FuseSource{Pool: "pu", Container: "cu"}, mp); err != nil {
+		t.Fatal(err)
+	}
+	p, err := cs.CoreV1().Pods("daos-system").Get(ctx, r.PodName(mp), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := p.Spec
+	if s.NodeName != "node-a" || !s.HostNetwork || s.RestartPolicy != corev1.RestartPolicyAlways || s.PriorityClassName != "system-node-critical" {
+		t.Errorf("pod placement: %+v", s)
+	}
+	c := s.Containers[0]
+	cmd := strings.Join(c.Command, " ")
+	for _, want := range []string{"--pool pu", "--container cu", "--mountpoint " + mp, "--foreground", "--multi-user"} {
+		if !strings.Contains(cmd, want) {
+			t.Errorf("dfuse command lacks %q: %s", want, cmd)
+		}
+	}
+	if c.SecurityContext == nil || c.SecurityContext.Privileged == nil || !*c.SecurityContext.Privileged {
+		t.Error("mount pod must be privileged (Bidirectional propagation, /dev/fuse)")
+	}
+	var staging *corev1.VolumeMount
+	for i := range c.VolumeMounts {
+		if c.VolumeMounts[i].Name == "staging" {
+			staging = &c.VolumeMounts[i]
+		}
+	}
+	if staging == nil || staging.MountPath != "/var/lib/daos-csi" || staging.MountPropagation == nil || *staging.MountPropagation != corev1.MountPropagationBidirectional {
+		t.Errorf("staging dir must be shared with the host at the same path: %+v", staging)
+	}
+	var agent string
+	for _, v := range s.Volumes {
+		if v.Name == "agent" {
+			agent = v.HostPath.Path
+		}
+	}
+	if agent != "/var/run/daos-operator/agent/daos" {
+		t.Errorf("mount pod must use the node agent socket: %q", agent)
+	}
+	if got := c.Resources.Limits.Memory().String(); got != "256Mi" || c.Resources.Requests.Memory().String() != "256Mi" {
+		t.Errorf("memory request = limit = 256Mi with one event queue: %s", got)
+	}
+	if !c.Resources.Limits.Cpu().IsZero() {
+		t.Error("a CPU limit would throttle the volume's I/O")
+	}
+	if p.Labels[LabelMountNode] != "node-a" || p.Annotations[AnnMountpoint] != mp || p.Annotations[AnnMountSource] != "pu/cu" {
+		t.Errorf("labels/annotations: %v %v", p.Labels, p.Annotations)
+	}
+}
+
+func TestMountMemoryFollowsEventQueues(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		over string
+		want string
+	}{
+		{nil, "", "256Mi"},
+		{[]string{"--eq-count=4"}, "", "376Mi"},
+		{[]string{"--thread-count", "48", "-e", "8"}, "", "536Mi"},
+		{[]string{"-e2"}, "", "296Mi"},
+		{[]string{"--eq-count=24"}, "1Gi", "1Gi"},
+	} {
+		q, err := MountMemory(c.args, c.over)
+		if err != nil || q.String() != c.want {
+			t.Errorf("%v %q: %s %v, want %s", c.args, c.over, q.String(), err, c.want)
+		}
+	}
+	if _, err := MountMemory(nil, "lots"); err == nil {
+		t.Error("a bad --mount-memory must be refused")
+	}
+}
+
+// The point of ADR-csi-002: a restarted plugin finds the mount pod still serving
+// and takes it over without touching it.
+func TestPodRunnerAdoptsALiveMountPod(t *testing.T) {
+	ctx := context.Background()
+	mounts := newFakeMounts()
+	r, cs := newTestPodRunner(mounts)
+	mp := "/var/lib/daos-csi/mounts/pvc-1"
+	mounts.mounts[mp] = "dfuse"
+	src := FuseSource{Pool: "pu", Container: "cu"}
+	if err := r.Start(ctx, src, mp); err != nil {
+		t.Fatal(err)
+	}
+	r2 := restarted(r) // a new plugin process, same cluster
+	if err := r2.Start(ctx, src, mp); err != nil {
+		t.Fatal(err)
+	}
+	if n, d := countActions(cs, "create"), countActions(cs, "delete"); n != 1 || d != 0 {
+		t.Fatalf("adoption must neither create nor delete: creates=%d deletes=%d", n, d)
+	}
+}
+
+func TestPodRunnerReplacesAPodForAnotherSourceOrThatEnded(t *testing.T) {
+	ctx := context.Background()
+	mounts := newFakeMounts()
+	r, cs := newTestPodRunner(mounts)
+	mp := "/var/lib/daos-csi/mounts/pvc-1"
+	mounts.mounts[mp] = "dfuse"
+	if err := r.Start(ctx, FuseSource{Pool: "pu", Container: "cu"}, mp); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Start(ctx, FuseSource{Pool: "pu", Container: "cu", SnapEpoch: "42"}, mp); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := cs.CoreV1().Pods("daos-system").Get(ctx, r.PodName(mp), metav1.GetOptions{})
+	if p.Annotations[AnnMountSource] != "pu/cu@42" || countActions(cs, "delete") != 1 {
+		t.Fatalf("another source must replace the pod: %v deletes=%d", p.Annotations, countActions(cs, "delete"))
+	}
+	p.Status.Phase = corev1.PodFailed
+	if _, err := cs.CoreV1().Pods("daos-system").UpdateStatus(ctx, p, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Start(ctx, FuseSource{Pool: "pu", Container: "cu", SnapEpoch: "42"}, mp); err != nil {
+		t.Fatal(err)
+	}
+	if countActions(cs, "delete") != 2 {
+		t.Fatal("a failed pod must be replaced")
+	}
+}
+
+func TestPodRunnerTimeoutSaysWhyAndLeavesThePod(t *testing.T) {
+	ctx := context.Background()
+	mounts := newFakeMounts()
+	r, cs := newTestPodRunner(mounts)
+	mp := "/var/lib/daos-csi/mounts/pvc-1"
+	go func() {
+		// kubelet reports the image pull problem
+		time.Sleep(100 * time.Millisecond)
+		p, err := cs.CoreV1().Pods("daos-system").Get(ctx, r.PodName(mp), metav1.GetOptions{})
+		if err != nil {
+			return
+		}
+		p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "dfuse", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff", Message: "pull daos-client:test"}}}}
+		_, _ = cs.CoreV1().Pods("daos-system").UpdateStatus(ctx, p, metav1.UpdateOptions{})
+	}()
+	err := r.Start(ctx, FuseSource{Pool: "pu", Container: "cu"}, mp)
+	if err == nil || !strings.Contains(err.Error(), "ImagePullBackOff") {
+		t.Fatalf("timeout must say why: %v", err)
+	}
+	if _, err := cs.CoreV1().Pods("daos-system").Get(ctx, r.PodName(mp), metav1.GetOptions{}); err != nil {
+		t.Fatalf("a pod still pulling must be left for the next NodeStage to adopt: %v", err)
+	}
+	// it mounts later: the retry adopts it
+	mounts.mounts[mp] = "dfuse"
+	if err := r.Start(ctx, FuseSource{Pool: "pu", Container: "cu"}, mp); err != nil || countActions(cs, "create") != 1 {
+		t.Fatalf("retry must adopt: %v creates=%d", err, countActions(cs, "create"))
+	}
+}
+
+func TestPodRunnerStopDeletesThePodAndClearsALeftoverMount(t *testing.T) {
+	ctx := context.Background()
+	mounts := newFakeMounts()
+	r, cs := newTestPodRunner(mounts)
+	mp := "/var/lib/daos-csi/mounts/pvc-1"
+	mounts.mounts[mp] = "dfuse"
+	if err := r.Start(ctx, FuseSource{Pool: "pu", Container: "cu"}, mp); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Stop(ctx, mp); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cs.CoreV1().Pods("daos-system").Get(ctx, r.PodName(mp), metav1.GetOptions{}); err == nil {
+		t.Fatal("Stop must delete the mount pod")
+	}
+	if _, ok := mounts.mounts[mp]; ok {
+		t.Fatal("a mount the pod left must be cleared")
+	}
+	if err := r.Stop(ctx, mp); err != nil {
+		t.Fatalf("Stop must be idempotent: %v", err)
+	}
+}
+
+func TestPodRunnerRunningNeedsARunningPodAndALiveMount(t *testing.T) {
+	ctx := context.Background()
+	mounts := newFakeMounts()
+	r, cs := newTestPodRunner(mounts)
+	mp := "/var/lib/daos-csi/mounts/pvc-1"
+	mounts.mounts[mp] = "dfuse"
+	if err := r.Start(ctx, FuseSource{Pool: "pu", Container: "cu"}, mp); err != nil {
+		t.Fatal(err)
+	}
+	if r.Running(mp) {
+		t.Fatal("a pod that is not Running yet is not serving")
+	}
+	p, _ := cs.CoreV1().Pods("daos-system").Get(ctx, r.PodName(mp), metav1.GetOptions{})
+	p.Status.Phase = corev1.PodRunning
+	_, _ = cs.CoreV1().Pods("daos-system").UpdateStatus(ctx, p, metav1.UpdateOptions{})
+	if !r.Running(mp) {
+		t.Fatal("running pod with a live mount is serving")
+	}
+	r.stat = func(string) (os.FileInfo, error) {
+		return nil, &os.PathError{Op: "stat", Path: mp, Err: syscall.ENOTCONN}
+	}
+	if r.Running(mp) {
+		t.Fatal("a dead FUSE mount is not serving")
+	}
+}
+
+// A plugin restart in pod mode: staged volumes keep their pods, a pod no volume
+// owns is removed, and nothing is restarted.
+func TestRecoveryInPodModeAdoptsAndRemovesOrphans(t *testing.T) {
+	ctx := context.Background()
+	mounts := newFakeMounts()
+	r, cs := newTestPodRunner(mounts)
+	stagingDir := t.TempDir()
+	r.StagingDir = stagingDir
+	d, err := New(Config{Endpoint: "unix:///tmp/x.sock", NodeID: "node-a", Containers: newFakeCRs(), Namespace: "n", Mounter: mounts, Fuse: r,
+		StagingDir: stagingDir, KubeletDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.mountinfo = filepath.Join(t.TempDir(), "none")
+	staging := filepath.Join(t.TempDir(), "staging")
+	vc := map[string]string{ctxPool: "kv", ctxContainer: "pvc-1", ctxPoolUUID: "pu", ctxContUUID: "cu"}
+	mnt := d.stagePath("pvc-1")
+	mounts.mounts[mnt] = "dfuse"
+	if _, err := d.NodeStageVolume(ctx, &csi.NodeStageVolumeRequest{VolumeId: "pvc-1", StagingTargetPath: staging, VolumeCapability: rwx(), VolumeContext: vc}); err != nil {
+		t.Fatal(err)
+	}
+	// an orphan: a pod whose NodeStage never finished
+	orphan := "/var/lib/daos-csi/mounts/pvc-gone"
+	mounts.mounts[orphan] = "dfuse"
+	if err := r.Start(ctx, FuseSource{Pool: "pu", Container: "gone"}, orphan); err != nil {
+		t.Fatal(err)
+	}
+	creates := countActions(cs, "create")
+
+	r2 := restarted(r)
+	d2, _ := New(Config{Endpoint: "unix:///tmp/x.sock", NodeID: "node-a", Containers: newFakeCRs(), Namespace: "n", Mounter: mounts, Fuse: r2,
+		StagingDir: stagingDir, KubeletDir: d.cfg.KubeletDir})
+	d2.mountinfo = d.mountinfo
+	if err := d2.recoverMounts(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if countActions(cs, "create") != creates {
+		t.Fatal("recovery must adopt the staged volume's pod, not create one")
+	}
+	if _, err := cs.CoreV1().Pods("daos-system").Get(ctx, r.PodName(mnt), metav1.GetOptions{}); err != nil {
+		t.Fatalf("the staged volume's pod must stay: %v", err)
+	}
+	if _, err := cs.CoreV1().Pods("daos-system").Get(ctx, r.PodName(orphan), metav1.GetOptions{}); err == nil {
+		t.Fatal("the orphan pod must be removed")
+	}
+}
+
+// kubectl drain refuses pods without a controller unless --force; the Node as
+// controller lets it evict mount pods, and deleting the Node collects them.
+func TestMountPodIsOwnedByItsNode(t *testing.T) {
+	ctx := context.Background()
+	mounts := newFakeMounts()
+	r, cs := newTestPodRunner(mounts)
+	mp := "/var/lib/daos-csi/mounts/pvc-1"
+	mounts.mounts[mp] = "dfuse"
+	if err := r.Start(ctx, FuseSource{Pool: "pu", Container: "cu"}, mp); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := cs.CoreV1().Pods("daos-system").Get(ctx, r.PodName(mp), metav1.GetOptions{})
+	c := metav1.GetControllerOf(p)
+	if c == nil || c.Kind != "Node" || c.Name != "node-a" || c.UID != "node-a-uid" {
+		t.Fatalf("the Node must be the mount pod's controller: %+v", p.OwnerReferences)
+	}
+	if p.Labels[LabelMountPod] != "true" {
+		t.Fatalf("mount pods carry the daos-csi marker drain selects on: %v", p.Labels)
+	}
+	// the node registers again under the same name: a new pod must name the new UID
+	if err := cs.CoreV1().Nodes().Delete(ctx, "node-a", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cs.CoreV1().Nodes().Create(ctx, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", UID: "node-a-uid-2"}}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	mp2 := "/var/lib/daos-csi/mounts/pvc-3"
+	mounts.mounts[mp2] = "dfuse"
+	if err := r.Start(ctx, FuseSource{Pool: "pu", Container: "cu3"}, mp2); err != nil {
+		t.Fatal(err)
+	}
+	p2, _ := cs.CoreV1().Pods("daos-system").Get(ctx, r.PodName(mp2), metav1.GetOptions{})
+	if c := metav1.GetControllerOf(p2); c == nil || c.UID != "node-a-uid-2" {
+		t.Fatalf("a re-registered node's new UID must own new pods: %+v", p2.OwnerReferences)
+	}
+	// no Node, no pod: a pod without an owner would block drain later
+	r2, _ := newTestPodRunner(mounts)
+	r2.NodeName = "node-missing"
+	if err := r2.Start(ctx, FuseSource{Pool: "pu", Container: "cu"}, "/var/lib/daos-csi/mounts/pvc-2"); err == nil {
+		t.Fatal("a mount pod must not be created without its Node owner")
+	}
+}
+
+// Node names may be up to 253 characters, label values at most 63.
+func TestLongNodeNameStaysValid(t *testing.T) {
+	ctx := context.Background()
+	long := "gpu-node-0001.rack-17.row-b.hall-3.datacenter.supercomputer.example.ac.kr"
+	if len(long) <= 63 {
+		t.Fatal("test name too short")
+	}
+	mounts := newFakeMounts()
+	cs := fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: long, UID: "u"}})
+	r := &PodRunner{Client: cs, Namespace: "daos-system", NodeName: long, Image: "i", StagingDir: "/var/lib/daos-csi", AgentDir: "/a",
+		Mounter: mounts, Timeout: time.Second, stat: func(string) (os.FileInfo, error) { return nil, nil }}
+	mp := "/var/lib/daos-csi/mounts/pvc-1"
+	mounts.mounts[mp] = "dfuse"
+	if err := r.Start(ctx, FuseSource{Pool: "pu", Container: "cu"}, mp); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := cs.CoreV1().Pods("daos-system").Get(ctx, r.PodName(mp), metav1.GetOptions{})
+	if p.Spec.NodeName != long {
+		t.Fatalf("spec.nodeName must keep the full name: %q", p.Spec.NodeName)
+	}
+	for k, v := range p.Labels {
+		if errs := validation.IsValidLabelValue(v); len(errs) > 0 {
+			t.Fatalf("label %s=%q is invalid: %v", k, v, errs)
+		}
+	}
+	// another node's pod must not be listed
+	other := &PodRunner{Client: cs, Namespace: "daos-system", NodeName: "node-b"}
+	if got, _ := other.MountPods(ctx); len(got) != 0 {
+		t.Fatalf("node-b must not see %s's pods: %v", long, got)
+	}
+	if got, err := r.MountPods(ctx); err != nil || got[mp] != p.Name {
+		t.Fatalf("the long-named node must find its pod: %v %v", got, err)
+	}
+}
+
+// A state file that cannot be read is unknown ownership: the pod may serve running
+// workloads, so recovery reports it and leaves it; a real orphan still goes. So
+// does a pod whose mount is still bound into a pod, whatever the state says.
+func TestRecoveryLeavesPodsItCannotProveOrphaned(t *testing.T) {
+	ctx := context.Background()
+	mounts := newFakeMounts()
+	r, cs := newTestPodRunner(mounts)
+	stagingDir := t.TempDir()
+	kubelet := t.TempDir()
+	r.StagingDir = stagingDir
+	d, _ := New(Config{Endpoint: "unix:///tmp/x.sock", NodeID: "node-a", Containers: newFakeCRs(), Namespace: "n", Mounter: mounts, Fuse: r,
+		StagingDir: stagingDir, KubeletDir: kubelet})
+	broken, orphan, bound := d.stagePath("pvc-broken"), d.stagePath("pvc-orphan"), d.stagePath("pvc-bound")
+	for _, mp := range []string{broken, orphan, bound} {
+		mounts.mounts[mp] = "dfuse"
+		if err := r.Start(ctx, FuseSource{Pool: "pu", Container: filepath.Base(mp)}, mp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(stagingDir, "state"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(d.statePath("pvc-broken"), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// mountinfo: pvc-bound's dfuse (0:61) is also bound into a pod's volume dir
+	mi := filepath.Join(t.TempDir(), "mountinfo")
+	lines := "100 1 0:61 / " + bound + " rw - fuse.daos dfuse rw\n" +
+		"101 1 0:61 / " + kubelet + "/pods/abc/volumes/kubernetes.io~csi/pvc-bound/mount rw - fuse.daos dfuse rw\n" +
+		"102 1 0:62 / " + orphan + " rw - fuse.daos dfuse rw\n"
+	if err := os.WriteFile(mi, []byte(lines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d.mountinfo = mi
+	err := d.recoverMounts(ctx)
+	if err == nil || !strings.Contains(err.Error(), "pvc-broken") || !strings.Contains(err.Error(), "bound into pods") {
+		t.Fatalf("recovery must report the unreadable state and the bound pod: %v", err)
+	}
+	get := func(mp string) error {
+		_, err := cs.CoreV1().Pods("daos-system").Get(ctx, r.PodName(mp), metav1.GetOptions{})
+		return err
+	}
+	if get(broken) != nil {
+		t.Fatal("a pod whose state file cannot be read must stay")
+	}
+	if get(bound) != nil {
+		t.Fatal("a pod whose mount is bound into pods must stay")
+	}
+	if get(orphan) == nil {
+		t.Fatal("the real orphan must be removed")
+	}
+}
+
+// An API server that never answers must not hold Running (a publish) or the
+// recovery listing (and so the CSI service) beyond APITimeout.
+func TestPodRunnerAPICallsAreBounded(t *testing.T) {
+	block := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-block:
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+	defer close(block)
+	cs, err := kubernetes.NewForConfig(&rest.Config{Host: srv.URL}) // no client-side timeout at all
+	if err != nil {
+		t.Fatal(err)
+	}
+	mounts := newFakeMounts()
+	r := &PodRunner{Client: cs, Namespace: "daos-system", NodeName: "node-a", Mounter: mounts, APITimeout: 200 * time.Millisecond}
+	start := time.Now()
+	if r.Running("/var/lib/daos-csi/mounts/pvc-1") {
+		t.Fatal("no answer is not running")
+	}
+	if _, err := r.MountPods(context.Background()); err == nil {
+		t.Fatal("listing must fail when the API does not answer")
+	}
+	if el := time.Since(start); el > 3*time.Second {
+		t.Fatalf("API calls must be bounded by APITimeout: took %s", el)
+	}
+}
+
+// Pods an earlier build made carry the component label but not the marker:
+// recovery must still adopt or remove them, and leave other daos-csi pods alone.
+func TestRecoveryFindsMountPodsWithoutTheMarker(t *testing.T) {
+	ctx := context.Background()
+	mounts := newFakeMounts()
+	r, cs := newTestPodRunner(mounts)
+	stagingDir := t.TempDir()
+	r.StagingDir = stagingDir
+	d, _ := New(Config{Endpoint: "unix:///tmp/x.sock", NodeID: "node-a", Containers: newFakeCRs(), Namespace: "n", Mounter: mounts, Fuse: r,
+		StagingDir: stagingDir, KubeletDir: t.TempDir()})
+	d.mountinfo = filepath.Join(t.TempDir(), "none")
+	kept, gone := d.stagePath("pvc-kept"), d.stagePath("pvc-gone")
+	old := func(name, mp string, labels map[string]string) {
+		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "daos-system", Labels: labels,
+			Annotations: map[string]string{AnnMountpoint: mp, AnnMountSource: "pu/" + filepath.Base(mp)}}}
+		if _, err := cs.CoreV1().Pods("daos-system").Create(ctx, p, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldLabels := map[string]string{LabelComponent: ComponentMount, LabelManagedBy: "daos-csi", LabelMountNode: "node-a"}
+	old(r.PodName(kept), kept, oldLabels)
+	old(r.PodName(gone), gone, oldLabels)
+	// a daos-csi pod on this node that is not a mount pod
+	old("daos-csi-other", "/elsewhere", map[string]string{LabelManagedBy: "daos-csi", LabelMountNode: "node-a"})
+	mounts.mounts[kept] = "dfuse"
+	if err := os.MkdirAll(filepath.Join(stagingDir, "state"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.saveState(volumeState{VolumeID: "pvc-kept", Pool: "pu", Container: "pvc-kept", Mount: kept}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.recoverMounts(ctx); err != nil {
+		t.Fatal(err)
+	}
+	get := func(name string) error {
+		_, err := cs.CoreV1().Pods("daos-system").Get(ctx, name, metav1.GetOptions{})
+		return err
+	}
+	if get(r.PodName(kept)) != nil {
+		t.Fatal("an old-format pod of a staged volume must stay")
+	}
+	if get(r.PodName(gone)) == nil {
+		t.Fatal("an old-format orphan must be removed")
+	}
+	if get("daos-csi-other") != nil {
+		t.Fatal("a daos-csi pod that is not a mount pod must be left alone")
+	}
+}
