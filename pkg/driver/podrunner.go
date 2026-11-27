@@ -61,11 +61,31 @@ const (
 
 // mountScript runs dfuse in the mount pod. It keeps dfuse up without a container
 // restart (a restart backs off for minutes) and clears the dead FUSE mount a
-// crashed dfuse leaves, so the volume comes back for new opens; on SIGTERM it
-// stops dfuse and unmounts. $1 is the mountpoint, the rest are dfuse arguments.
+// crashed dfuse leaves, so the volume comes back for new opens. On SIGTERM it
+// unmounts, which is the only way dfuse exits cleanly: dfuse has no SIGTERM
+// handler, so a signal kills it with its container handle open, and DAOS then
+// refuses to destroy the container (DER_BUSY) until the pool's handles are
+// evicted. The signal is the fallback: at once for a mount that will not
+// unmount, and after DFUSE_STOP_WAIT seconds (20, under the pod's 30 s grace)
+// for a dfuse that outlives its unmount, as it does while the mount is still
+// bound into a pod. $1 is the mountpoint, the rest are dfuse arguments.
 const mountScript = `mp="$1"; shift
 pid=
-stop() { [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null && wait "$pid"; fusermount3 -u "$mp" 2>/dev/null; exit 0; }
+stop() {
+  if [ -n "$pid" ]; then
+    if fusermount3 -u "$mp" 2>/dev/null; then
+      (sleep "${DFUSE_STOP_WAIT:-20}"; kill -TERM "$pid" 2>/dev/null) &
+      watchdog=$!
+      wait "$pid"
+      kill "$watchdog" 2>/dev/null
+    else
+      kill -TERM "$pid" 2>/dev/null
+      wait "$pid"
+    fi
+  fi
+  fusermount3 -uz "$mp" 2>/dev/null
+  exit 0
+}
 trap stop TERM INT
 while :; do
   fusermount3 -uz "$mp" 2>/dev/null
