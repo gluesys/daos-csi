@@ -651,7 +651,7 @@ func TestRecoveryRemovesStrayMountDirs(t *testing.T) {
 // runMountScript runs mountScript with stand-ins for dfuse and fusermount3 and
 // sends it SIGTERM once dfuse is up. The stand-in dfuse leaves "clean" when its
 // mount went away under it and "killed" when a signal ended it.
-func runMountScript(t *testing.T, unmountWorks bool) (dir string) {
+func runMountScript(t *testing.T, unmount string) (dir string) {
 	t.Helper()
 	dir = t.TempDir()
 	bin := filepath.Join(dir, "bin")
@@ -671,15 +671,17 @@ touch "$D/clean"
 	fm := `[ "$1" = -u ] || exit 0
 [ -e "$D/started" ] || exit 1
 `
-	if unmountWorks {
+	switch unmount {
+	case "works":
 		fm += `touch "$D/unmounted"` + "\n"
-	} else {
+	case "fails":
 		fm += "exit 1\n"
+	case "leaves dfuse": // succeeds, but the FUSE session lives on (still bound elsewhere)
 	}
 	stub("fusermount3", fm)
 
 	cmd := exec.Command("/bin/sh", "-c", mountScript, "dfuse-mount", filepath.Join(dir, "mnt"))
-	cmd.Env = append(os.Environ(), "D="+dir, "PATH="+bin+":"+os.Getenv("PATH"))
+	cmd.Env = append(os.Environ(), "D="+dir, "DFUSE_STOP_WAIT=1", "PATH="+bin+":"+os.Getenv("PATH"))
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -714,7 +716,7 @@ touch "$D/clean"
 // dfuse closes its container handle only when it is unmounted; a signal leaves
 // the handle open and the container cannot be destroyed (DER_BUSY).
 func TestMountScriptStopsDfuseByUnmounting(t *testing.T) {
-	dir := runMountScript(t, true)
+	dir := runMountScript(t, "works")
 	if _, err := os.Stat(filepath.Join(dir, "clean")); err != nil {
 		t.Fatal("dfuse did not exit through the unmount")
 	}
@@ -724,8 +726,17 @@ func TestMountScriptStopsDfuseByUnmounting(t *testing.T) {
 }
 
 func TestMountScriptSignalsDfuseWhenUnmountFails(t *testing.T) {
-	dir := runMountScript(t, false)
+	dir := runMountScript(t, "fails")
 	if _, err := os.Stat(filepath.Join(dir, "killed")); err != nil {
 		t.Fatal("a mount that will not unmount must still end dfuse")
+	}
+}
+
+// Unmounting the staging path does not end dfuse while the mount is bound into a
+// pod: the script must not wait for it until the kubelet kills the pod.
+func TestMountScriptSignalsDfuseThatOutlivesItsUnmount(t *testing.T) {
+	dir := runMountScript(t, "leaves dfuse")
+	if _, err := os.Stat(filepath.Join(dir, "killed")); err != nil {
+		t.Fatal("dfuse was left running after the wait")
 	}
 }
