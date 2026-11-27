@@ -3,7 +3,7 @@
 
 # ADR-csi-002: 볼륨별 마운트 파드 — dfuse 수명을 노드 플러그인에서 떼어 낸다
 
-- 상태: 제안(초안). 1단계 구현은 daos-csi `feat/mount-pod`, 차트는 daos-operator `feat/csi-mount-pod` (부록 B)
+- 상태: **승인** (2026-11-27, kpkim). 1단계 구현은 daos-csi !10, 차트는 daos-operator !133 (부록 B)
 - 날짜: 2026-11-27
 - 대체 대상: ADR-csi-001 의 "볼륨당 dfuse 를 노드 플러그인의 자식 프로세스로" 부분(나머지는 유지)
 - 결정자:
@@ -281,7 +281,7 @@ e2e 에는 앞의 두 줄을 회귀 시험으로 넣는다. 지금 e2e 에는 �
 
 ## 부록 B. 1단계 구현과 레인 B 실기 (2026-11-27)
 
-**구현.** 드라이버는 daos-csi `feat/mount-pod`, 차트는 daos-operator `feat/csi-mount-pod` 다.
+**구현.** 드라이버는 daos-csi !10(edcacf9e), 차트는 daos-operator !133(bb179fa5) 이다.
 
 - `FuseRunner` 를 `PodRunner` 로 구현했다. stage·publish·복구 흐름은 바꾸지 않았다.
 - 노드 플러그인 플래그는 `--mount-mode=pod` 이고, 차트 값은 `csi.mountMode: pod` 다. 기본값은 `process` 다.
@@ -312,3 +312,14 @@ e2e 에는 앞의 두 줄을 회귀 시험으로 넣는다. 지금 e2e 에는 �
 | 마운트 파드 안의 dfuse 강제 종료(kill -9) | 그 볼륨만 `ENOTCONN`, 다른 볼륨은 정상. 스크립트가 dfuse 를 다시 띄움(컨테이너 재시작 0). 앱 파드를 다시 만들면 정상이고, 그 전에 쓴 데이터(234회분)가 남아 있음 |
 | 앱 파드·PVC 삭제 | 마운트 파드 0, 노드의 FUSE 마운트 0, 상태 파일 0, PV·DaosContainer 정리 |
 
+**리뷰 반영본 재실기 (2026-11-27).** 드라이버 dc836363, 차트 87d89a6e. 앱이 계속 쓰는 상태에서 했다.
+
+| 시험 | 결과 |
+|---|---|
+| 노드 플러그인 파드 삭제(누적 재시작 4회) | **쓰기 오류 0**(누적 795회). 마운트 파드는 같은 UID, 재시작 0 |
+| 상태 파일을 숨기고 플러그인 재시작 | 마운트 파드를 지우지 않음("bound into pods; left in place"). 플러그인 컨테이너의 mountinfo 에서 마운트 지점과 앱 파드 bind 가 같은 장치로 보였다 |
+| 상태 파일도 bind 도 없는 마운트 파드(손으로 만듦) | 플러그인 재시작 때 삭제·언마운트. 진짜 마운트 파드는 그대로 |
+| 소유자 Node | ownerReference 의 UID 가 Node 와 일치, 약 6분 동안 가비지 컬렉터가 지우지 않음 |
+| 5절 drain 3단계 | 1단계 `--pod-selector='!csi.daos.gluesys.com/mount-pod'` 로 앱만 퇴출, unstage 로 마운트 파드·FUSE 마운트·상태 파일 0, 3단계 전체 drain 정상. 드라이런에서 마운트 파드는 drain 을 막지 않았다 |
+
+고아 마운트 파드를 지운 뒤 빈 마운트 디렉터리가 남는다. 동작에는 영향이 없고 다음 단계에서 정리한다.
