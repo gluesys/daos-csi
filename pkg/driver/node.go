@@ -523,7 +523,7 @@ func (d *Driver) unbind(dst string) error {
 // mountPodLister is the part of PodRunner orphan cleanup needs.
 type mountPodLister interface {
 	MountPods(ctx context.Context) (map[string]string, error)
-	DeletePod(ctx context.Context, name string) error
+	RemoveOrphan(ctx context.Context, name, mountpoint string) error
 }
 
 // removeOrphanMountPods deletes this node's mount pods that no staged volume
@@ -546,7 +546,7 @@ func (d *Driver) removeOrphanMountPods(ctx context.Context, pl mountPodLister, o
 			continue
 		}
 		klog.InfoS("removing orphan mount pod", "pod", name, "mountpoint", mp)
-		if err := pl.DeletePod(ctx, name); err != nil {
+		if err := pl.RemoveOrphan(ctx, name, mp); err != nil {
 			errs = append(errs, name+": "+err.Error())
 		}
 	}

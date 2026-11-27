@@ -522,3 +522,73 @@ func TestRecoveryFindsMountPodsWithoutTheMarker(t *testing.T) {
 		t.Fatal("a daos-csi pod that is not a mount pod must be left alone")
 	}
 }
+
+// An orphan's mountpoint directory goes once its pod is gone and nothing is
+// mounted there (lane B 2026-11-27 found it left behind).
+func TestRecoveryRemovesTheOrphansDirectory(t *testing.T) {
+	ctx := context.Background()
+	mounts := newFakeMounts()
+	r, _ := newTestPodRunner(mounts)
+	stagingDir := t.TempDir()
+	r.StagingDir = stagingDir
+	d, _ := New(Config{Endpoint: "unix:///tmp/x.sock", NodeID: "node-a", Containers: newFakeCRs(), Namespace: "n", Mounter: mounts, Fuse: r,
+		StagingDir: stagingDir, KubeletDir: t.TempDir()})
+	d.mountinfo = filepath.Join(t.TempDir(), "none")
+	orphan := d.stagePath("pvc-gone")
+	if err := os.MkdirAll(orphan, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mounts.mounts[orphan] = "dfuse"
+	if err := r.Start(ctx, FuseSource{Pool: "pu", Container: "gone"}, orphan); err != nil {
+		t.Fatal(err)
+	}
+	delete(mounts.mounts, orphan) // the pod unmounts on SIGTERM
+	if err := restartedDriver(d, r).recoverMounts(ctx); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(orphan); os.IsNotExist(err) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the orphan's mountpoint directory must be removed")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// The directory stays while something is mounted on it, and when a pod of the
+// same name exists again (a NodeStage for that volume came in meanwhile).
+func TestOrphanDirectoryStaysWhileInUse(t *testing.T) {
+	ctx := context.Background()
+	mounts := newFakeMounts()
+	r, _ := newTestPodRunner(mounts)
+	r.Timeout = 300 * time.Millisecond
+	mounted := filepath.Join(t.TempDir(), "pvc-mounted")
+	restaged := filepath.Join(t.TempDir(), "pvc-restaged")
+	for _, mp := range []string{mounted, restaged} {
+		if err := os.MkdirAll(mp, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mounts.mounts[mp] = "dfuse"
+	}
+	if err := r.Start(ctx, FuseSource{Pool: "pu", Container: "restaged"}, restaged); err != nil {
+		t.Fatal(err)
+	}
+	delete(mounts.mounts, restaged)
+	r.removeDirWhenGone(r.PodName(mounted), mounted)   // no pod, still mounted
+	r.removeDirWhenGone(r.PodName(restaged), restaged) // pod there, nothing mounted
+	for _, mp := range []string{mounted, restaged} {
+		if _, err := os.Stat(mp); err != nil {
+			t.Fatalf("%s must stay: %v", mp, err)
+		}
+	}
+}
+
+func restartedDriver(d *Driver, r *PodRunner) *Driver {
+	d2, _ := New(Config{Endpoint: "unix:///tmp/x.sock", NodeID: "node-a", Containers: newFakeCRs(), Namespace: "n", Mounter: r.Mounter,
+		Fuse: restarted(r), StagingDir: d.cfg.StagingDir, KubeletDir: d.cfg.KubeletDir})
+	d2.mountinfo = d.mountinfo
+	return d2
+}
