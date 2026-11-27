@@ -523,7 +523,7 @@ func (d *Driver) unbind(dst string) error {
 // mountPodLister is the part of PodRunner orphan cleanup needs.
 type mountPodLister interface {
 	MountPods(ctx context.Context) (map[string]string, error)
-	DeletePod(ctx context.Context, name string) error
+	RemoveOrphan(ctx context.Context, name, mountpoint string) error
 }
 
 // removeOrphanMountPods deletes this node's mount pods that no staged volume
@@ -546,14 +546,42 @@ func (d *Driver) removeOrphanMountPods(ctx context.Context, pl mountPodLister, o
 			continue
 		}
 		klog.InfoS("removing orphan mount pod", "pod", name, "mountpoint", mp)
-		if err := pl.DeletePod(ctx, name); err != nil {
+		if err := pl.RemoveOrphan(ctx, name, mp); err != nil {
 			errs = append(errs, name+": "+err.Error())
 		}
 	}
+	d.removeStrayMountDirs(owned, pods)
 	if len(errs) > 0 {
 		return fmt.Errorf("%s", strings.Join(errs, "; "))
 	}
 	return nil
+}
+
+// removeStrayMountDirs removes the empty directories under <staging>/mounts
+// that no staged volume and no mount pod has: an orphan's directory whose
+// cleanup a plugin restart cut short (RemoveOrphan cleans up in the
+// background). A pod still terminating is in pods, and the orphan loop above
+// started its cleanup again. Recovery runs before the node service is
+// registered, so no NodeStage makes a directory meanwhile.
+func (d *Driver) removeStrayMountDirs(owned map[string]bool, pods map[string]string) {
+	dir := filepath.Join(d.cfg.StagingDir, "mounts")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		mp := filepath.Join(dir, e.Name())
+		if !e.IsDir() || owned[mp] || pods[mp] != "" {
+			continue
+		}
+		if notMnt, err := d.cfg.Mounter.IsLikelyNotMountPoint(mp); err != nil || !notMnt {
+			continue
+		}
+		// Remove, not RemoveAll: only an empty directory goes
+		if err := os.Remove(mp); err == nil {
+			klog.InfoS("removed stray mountpoint directory", "mountpoint", mp)
+		}
+	}
 }
 
 // boundIntoPods reports whether the mount at mp is also mounted somewhere under

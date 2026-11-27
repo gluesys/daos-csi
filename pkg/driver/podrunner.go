@@ -333,6 +333,59 @@ func (r *PodRunner) DeletePod(ctx context.Context, name string) error {
 	return err
 }
 
+// RemoveOrphan deletes an orphan mount pod and, in the background, its
+// mountpoint directory once the pod is gone: recovery does not wait for pods
+// to terminate before it recovers the staged volumes.
+func (r *PodRunner) RemoveOrphan(ctx context.Context, name, mountpoint string) error {
+	if err := r.DeletePod(ctx, name); err != nil {
+		return err
+	}
+	go r.removeDirWhenGone(name, mountpoint)
+	return nil
+}
+
+// removeDirWhenGone removes an orphan's empty mountpoint directory after its
+// pod is gone. It holds the mountpoint's lock and checks again that no pod of
+// that name exists: a NodeStage for the same volume either runs after it (the
+// pod script makes the directory again) or before it, and then the new pod is
+// there and the directory stays. A directory something is still mounted on
+// stays too.
+func (r *PodRunner) removeDirWhenGone(name, mountpoint string) {
+	wait := r.Timeout
+	if wait <= 0 {
+		wait = defaultPodWait
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), wait)
+	defer cancel()
+	gone := func() bool {
+		actx, acancel := r.apiContext(ctx)
+		defer acancel()
+		_, err := r.Client.CoreV1().Pods(r.Namespace).Get(actx, name, metav1.GetOptions{})
+		return apierrors.IsNotFound(err)
+	}
+	for !gone() {
+		select {
+		case <-ctx.Done():
+			klog.InfoS("orphan mount pod still there; leaving its directory", "pod", name, "mountpoint", mountpoint)
+			return
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+	l := r.lockFor(mountpoint)
+	l.Lock()
+	defer l.Unlock()
+	if !gone() {
+		return
+	}
+	if notMnt, err := r.Mounter.IsLikelyNotMountPoint(mountpoint); err != nil || !notMnt {
+		return
+	}
+	// Remove, not RemoveAll: only an empty directory goes
+	if err := os.Remove(mountpoint); err != nil && !os.IsNotExist(err) {
+		klog.InfoS("cannot remove orphan mountpoint", "mountpoint", mountpoint, "err", err)
+	}
+}
+
 // apiContext bounds one API call by APITimeout unless the caller's deadline is sooner.
 func (r *PodRunner) apiContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	wait := r.APITimeout
