@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -644,5 +645,87 @@ func TestRecoveryRemovesStrayMountDirs(t *testing.T) {
 	}
 	if len(swept) != 1 || swept[0] != "true" {
 		t.Fatalf("the terminating orphan's pod must be deleted again (cleanup restarted), its directory kept meanwhile: %v", swept)
+	}
+}
+
+// runMountScript runs mountScript with stand-ins for dfuse and fusermount3 and
+// sends it SIGTERM once dfuse is up. The stand-in dfuse leaves "clean" when its
+// mount went away under it and "killed" when a signal ended it.
+func runMountScript(t *testing.T, unmountWorks bool) (dir string) {
+	t.Helper()
+	dir = t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	if err := os.Mkdir(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stub := func(name, body string) {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stub("dfuse", `trap 'touch "$D/killed"; exit 143' TERM
+touch "$D/started"
+while [ ! -e "$D/unmounted" ]; do sleep 0.05; done
+touch "$D/clean"
+`)
+	fm := `[ "$1" = -u ] || exit 0
+[ -e "$D/started" ] || exit 1
+`
+	if unmountWorks {
+		fm += `touch "$D/unmounted"` + "\n"
+	} else {
+		fm += "exit 1\n"
+	}
+	stub("fusermount3", fm)
+
+	cmd := exec.Command("/bin/sh", "-c", mountScript, "dfuse-mount", filepath.Join(dir, "mnt"))
+	cmd.Env = append(os.Environ(), "D="+dir, "PATH="+bin+":"+os.Getenv("PATH"))
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "started")); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			_ = cmd.Process.Kill()
+			t.Fatal("dfuse never started")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("the mount script must exit 0 on SIGTERM: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatal("the mount script did not stop on SIGTERM")
+	}
+	return dir
+}
+
+// dfuse closes its container handle only when it is unmounted; a signal leaves
+// the handle open and the container cannot be destroyed (DER_BUSY).
+func TestMountScriptStopsDfuseByUnmounting(t *testing.T) {
+	dir := runMountScript(t, true)
+	if _, err := os.Stat(filepath.Join(dir, "clean")); err != nil {
+		t.Fatal("dfuse did not exit through the unmount")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "killed")); err == nil {
+		t.Fatal("dfuse was signalled although the unmount worked")
+	}
+}
+
+func TestMountScriptSignalsDfuseWhenUnmountFails(t *testing.T) {
+	dir := runMountScript(t, false)
+	if _, err := os.Stat(filepath.Join(dir, "killed")); err != nil {
+		t.Fatal("a mount that will not unmount must still end dfuse")
 	}
 }
