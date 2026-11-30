@@ -91,11 +91,11 @@ func healthSetup(t *testing.T, remount bool, ro ...bool) (*Driver, *eventFuse, *
 func killDfuse(d *Driver, fuse *eventFuse, dead *deadMounts, targets []string) {
 	_ = fuse.Stop(context.Background(), d.stagePath("pvc-1"))
 	if dead.group == nil {
-		dead.group = map[string]bool{}
+		dead.group = map[string]string{}
 	}
 	for _, tp := range targets {
 		dead.dead[tp] = true
-		dead.group[tp] = true // binds of one mount: one peer group
+		dead.group[tp] = "1" // binds of one mount: one peer group
 	}
 }
 
@@ -677,5 +677,109 @@ func TestRepairRefusesMixedReadOnlyAndWritableTargets(t *testing.T) {
 	}
 	if n := strings.Count(strings.Join(fuse.events, "\n"), "RemountRefused"); n != 2 {
 		t.Fatalf("one RemountRefused per target, once: %v", fuse.events)
+	}
+}
+
+// writeMountinfo gives each target a topmost mount in the named peer group
+// ("" for a private mount).
+func writeMountinfo(t *testing.T, d *Driver, groups map[string]string) {
+	t.Helper()
+	var b strings.Builder
+	id := 2000
+	for tp, g := range groups {
+		opt := ""
+		if g != "" {
+			opt = " shared:" + g
+		}
+		fmt.Fprintf(&b, "%d 96 0:61 / %s rw,relatime%s - fuse.daos dfuse rw\n", id, strings.ReplaceAll(tp, " ", `\040`), opt)
+		id++
+	}
+	d.mountinfo = filepath.Join(t.TempDir(), "mountinfo")
+	if err := os.WriteFile(d.mountinfo, []byte(b.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// dfuse can die between two stats: the read-only target answered, the
+// writable one did not. They are still one peer group, and a writable layer on
+// the dead target would reach the read-only pod.
+func TestRepairCountsLiveTargetsOfThePeerGroup(t *testing.T) {
+	for _, known := range []bool{false, true} {
+		ctx := context.Background()
+		d, fuse, dead, targets := healthSetup(t, true, false, true)
+		if known {
+			writeMountinfo(t, d, map[string]string{targets[0]: "7", targets[1]: "7"})
+		}
+		killDfuse(d, fuse, dead, targets)
+		delete(dead.dead, targets[1]) // the read-only stat came first
+		calls := len(dead.calls)
+		d.repairOnce(ctx)
+		if len(dead.calls) != calls {
+			t.Fatalf("mountinfo known=%v: nothing may be mounted: %v", known, dead.calls[calls:])
+		}
+		ev := strings.Join(fuse.events, "\n")
+		if !strings.Contains(ev, "RemountRefused") || strings.Contains(ev, "Remounted") {
+			t.Fatalf("mountinfo known=%v: the writable target must be refused: %v", known, fuse.events)
+		}
+	}
+}
+
+// Read-only and writable targets in different peer groups do not reach each
+// other: each group gets its own remount with its own mode.
+func TestRepairRemountsSeparatePeerGroupsEachInItsMode(t *testing.T) {
+	ctx := context.Background()
+	d, fuse, dead, targets := healthSetup(t, true, false, true)
+	mnt := d.stagePath("pvc-1")
+	writeMountinfo(t, d, map[string]string{targets[0]: "7", targets[1]: "8"})
+	killDfuse(d, fuse, dead, targets)
+	dead.group[targets[1]] = "2"
+	d.repairOnce(ctx)
+	if dead.dead[targets[0]] || dead.dead[targets[1]] {
+		t.Fatalf("both groups must be repaired: %v events %v", dead.dead, fuse.events)
+	}
+	if dead.mounts[targets[0]] != mnt || strings.Join(dead.opts[targets[0]], ",") != "bind" {
+		t.Fatalf("the writable target must be bound from the recovered mount: %s %v", dead.mounts[targets[0]], dead.opts[targets[0]])
+	}
+	if !strings.HasPrefix(dead.mounts[targets[1]], d.roDir) {
+		t.Fatalf("the read-only target must be bound from the private read-only mount: %s", dead.mounts[targets[1]])
+	}
+	ev := strings.Join(fuse.events, "\n")
+	if strings.Contains(ev, "RemountRefused") || strings.Count(ev, "Remounted") != 2 {
+		t.Fatalf("two Remounted, no refusal: %v", fuse.events)
+	}
+}
+
+func TestPeerGroupsFromMountinfo(t *testing.T) {
+	d := &Driver{}
+	dir := t.TempDir()
+	a, b, c := filepath.Join(dir, "a"), filepath.Join(dir, "b b"), filepath.Join(dir, "c")
+	mi := filepath.Join(dir, "mountinfo")
+	lines := []string{
+		"10 1 0:61 / " + a + " rw shared:5 - fuse.daos dfuse rw",
+		"11 1 0:61 / " + strings.ReplaceAll(b, " ", `\040`) + " rw shared:5 - fuse.daos dfuse rw",
+		"12 1 0:61 / " + c + " rw shared:5 - fuse.daos dfuse rw",
+		"13 12 0:62 / " + c + " rw shared:9 master:5 - fuse.daos dfuse rw", // stacked on top
+	}
+	if err := os.WriteFile(mi, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d.mountinfo = mi
+	got := d.peerGroups(map[string]bool{a: false, b: true, c: false})
+	if got[a] != "shared:5" || got[b] != "shared:5" || got[c] != "shared:9" {
+		t.Fatalf("groups by the topmost mount: %v", got)
+	}
+	got = d.peerGroups(map[string]bool{a: false, filepath.Join(dir, "missing"): true})
+	if got[a] != "volume" || len(got) != 2 {
+		t.Fatalf("a target missing from mountinfo puts all in one group: %v", got)
+	}
+	if err := os.WriteFile(mi, []byte(lines[0]+"\n13 1 0:61 / "+c+" rw - fuse.daos dfuse rw\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := d.peerGroups(map[string]bool{a: false, c: true}); got[a] != "volume" || got[c] != "volume" {
+		t.Fatalf("a target without a shared field puts all in one group: %v", got)
+	}
+	d.mountinfo = filepath.Join(dir, "none")
+	if got := d.peerGroups(map[string]bool{a: false}); got[a] != "volume" {
+		t.Fatalf("unreadable mountinfo puts all in one group: %v", got)
 	}
 }

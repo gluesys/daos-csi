@@ -18,6 +18,7 @@ limitations under the License.
 package driver
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -297,19 +298,49 @@ func (d *Driver) repairVolume(ctx context.Context, id string) {
 		}
 		return
 	}
-	// The dead targets are binds of one mount and so one peer group: a mount
-	// made on top of any of them propagates onto all of them and into their
-	// containers. One mount per volume, then, and one read-only flag for all:
-	// when read-only and writable pods share the dead mount, no single remount
-	// is right for both, and a writable layer would reach the read-only pods.
-	ro := s.Targets[dead[0]]
-	for _, t := range dead[1:] {
-		if s.Targets[t] != ro {
-			for _, t := range dead {
-				d.report(ctx, t, s.Mount, "RemountRefused", fmt.Sprintf("volume %s: dfuse ended under %s. Read-only and writable pods share this volume on the node, and one remount reaches them all: recreate the pods", id, t))
-			}
-			return
+	// A mount made on top of a target propagates onto every member of the
+	// target's peer group and into their containers, live members included
+	// (dfuse may die between our stats). So targets go by their real peer
+	// group, and a group that holds read-only and writable targets gets no
+	// remount: no single one is right for both, and a writable layer would
+	// reach the read-only pods. Groups unknown: the whole volume is one group.
+	groups := d.peerGroups(s.Targets)
+	type group struct {
+		dead  []string
+		ro    bool
+		mixed bool
+		seen  bool
+	}
+	byID := map[string]*group{}
+	for t, ro := range s.Targets {
+		g := byID[groups[t]]
+		if g == nil {
+			g = &group{ro: ro}
+			byID[groups[t]] = g
 		}
+		g.mixed = g.mixed || g.ro != ro
+	}
+	var todo []*group
+	for _, t := range dead {
+		g := byID[groups[t]]
+		g.dead = append(g.dead, t)
+		if !g.seen {
+			g.seen = true
+			todo = append(todo, g)
+		}
+	}
+	var ok []*group
+	for _, g := range todo {
+		if !g.mixed {
+			ok = append(ok, g)
+			continue
+		}
+		for _, t := range g.dead {
+			d.report(ctx, t, s.Mount, "RemountRefused", fmt.Sprintf("volume %s: dfuse ended under %s. Read-only and writable pods share this mount on the node, and one remount reaches them all: recreate the pods", id, t))
+		}
+	}
+	if len(ok) == 0 {
+		return
 	}
 	// the staged mount first: in pod mode the mount pod restarts dfuse by itself
 	// and Recover waits for it; in process mode Start runs a new one
@@ -324,13 +355,19 @@ func (d *Driver) repairVolume(ctx context.Context, id string) {
 		}
 		d.setReported(s.Mount, false)
 	}
-	// mount on one dead target; propagation brings it to the others. A target
-	// still dead after that is in another peer group and gets its own mount.
+	for _, g := range ok {
+		d.remountGroup(ctx, id, s.Mount, g.dead, g.ro)
+	}
+}
+
+// remountGroup mounts on one dead target of a peer group; propagation brings
+// it to the others. A target still dead after that gets its own mount.
+func (d *Driver) remountGroup(ctx context.Context, id, mnt string, dead []string, ro bool) {
 	for len(dead) > 0 {
 		t := dead[0]
-		if err := d.bindOver(s.Mount, t, ro); err != nil {
+		if err := d.bindOver(mnt, t, ro); err != nil {
 			for _, t := range dead {
-				d.report(ctx, t, s.Mount, "RemountFailed", fmt.Sprintf("volume %s: cannot bind the recovered mount into %s: %v", id, t, err))
+				d.report(ctx, t, mnt, "RemountFailed", fmt.Sprintf("volume %s: cannot bind the recovered mount into %s: %v", id, t, err))
 			}
 			return
 		}
@@ -341,17 +378,68 @@ func (d *Driver) repairVolume(ctx context.Context, id string) {
 				continue
 			}
 			d.setReported(t, false)
-			d.event(ctx, s.Mount, "Remounted", fmt.Sprintf("volume %s: dfuse is back and bound again into %s; containers see it with mountPropagation HostToContainer, files held open before stay lost", id, t), false)
+			d.event(ctx, mnt, "Remounted", fmt.Sprintf("volume %s: dfuse is back and bound again into %s; containers see it with mountPropagation HostToContainer, files held open before stay lost", id, t), false)
 		}
 		if len(still) == len(dead) {
 			// the mount did not take where it was made: do not stack more
 			for _, t := range still {
-				d.report(ctx, t, s.Mount, "RemountFailed", fmt.Sprintf("volume %s: bound the recovered mount into %s but it still does not answer", id, t))
+				d.report(ctx, t, mnt, "RemountFailed", fmt.Sprintf("volume %s: bound the recovered mount into %s but it still does not answer", id, t))
 			}
 			return
 		}
 		dead = still
 	}
+}
+
+// peerGroups names the peer group of the topmost mount at each target, from
+// the "shared:N" field of mountinfo(5): a mount made on a target reaches
+// exactly that group. When mountinfo cannot be read, a target is not in it or
+// has no shared field (this namespace may not see its propagation), every
+// target gets the same name: nothing is known, so anything may reach anything.
+func (d *Driver) peerGroups(targets map[string]bool) map[string]string {
+	all := func() map[string]string {
+		out := map[string]string{}
+		for t := range targets {
+			out[t] = "volume"
+		}
+		return out
+	}
+	f, err := os.Open(d.mountinfo)
+	if err != nil {
+		return all()
+	}
+	defer f.Close()
+	top := map[string]string{}
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 7 {
+			continue
+		}
+		mp := strings.ReplaceAll(fields[4], `\040`, " ")
+		if _, ok := targets[mp]; !ok {
+			continue
+		}
+		g := ""
+		for _, o := range fields[6:] {
+			if o == "-" {
+				break
+			}
+			if strings.HasPrefix(o, "shared:") {
+				g = o
+			}
+		}
+		top[mp] = g // later lines are mounted on top of earlier ones
+	}
+	if sc.Err() != nil || len(top) != len(targets) {
+		return all()
+	}
+	for _, g := range top {
+		if g == "" {
+			return all()
+		}
+	}
+	return top
 }
 
 // bindOver binds src on top of the dead mount at dst instead of replacing it.

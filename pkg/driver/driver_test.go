@@ -416,8 +416,8 @@ type deadMounts struct {
 	*fakeMounts
 	dead      map[string]bool
 	unmounted map[string]bool
-	buried    map[string]int  // dead mounts under a live one
-	group     map[string]bool // dead mounts in one peer group (binds of one mount)
+	buried    map[string]int    // dead mounts under a live one
+	group     map[string]string // peer group of each dead mount (binds of one mount share one)
 }
 
 func (m *deadMounts) IsLikelyNotMountPoint(p string) (bool, error) {
@@ -438,9 +438,9 @@ func (m *deadMounts) Mount(source, target, fstype string, options []string) erro
 	}
 	// a mount on top of one member of a peer group propagates onto every member
 	onto := []string{target}
-	if m.group[target] {
+	if g := m.group[target]; g != "" {
 		for p := range m.group {
-			if p != target && m.dead[p] {
+			if p != target && m.dead[p] && m.group[p] == g {
 				onto = append(onto, p)
 			}
 		}

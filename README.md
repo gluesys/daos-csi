@@ -110,8 +110,9 @@ NodeStageVolume 1.06s(dfuse over ofi+verbs) → Publish → 쓰기·읽기 → U
   - 앱 컨테이너의 volumeMount 에 **`mountPropagation: HostToContainer`** 가 있어야 컨테이너 안의 경로가 돌아온다. 없으면 파드를 다시 만들어야 한다.
   - **죽기 전에 열려 있던 파일(fd)은 돌아오지 않는다.** 새로 연 파일부터 정상이다.
   - pod 모드는 마운트 파드가 dfuse 를 그 자리에서 다시 띄운다. process 모드는 플러그인이 dfuse 를 다시 띄운다.
-  - 한 노드에서 같은 볼륨을 **읽기 전용 파드와 쓰기 파드가 함께** 쓰면 다시 bind 하지 않고 `RemountRefused` 를 남긴다.
-    한 마운트의 bind 들은 서로 전파되므로, 한 번의 마운트로는 두 쪽에 맞출 수 없다.
+  - 한 노드에서 같은 볼륨을 **읽기 전용 파드와 쓰기 파드가 같은 마운트로** 쓰면 다시 bind 하지 않고 `RemountRefused` 를 남긴다.
+    한 마운트의 bind 들은 서로 전파되므로(같은 peer group), 한 번의 마운트로는 두 쪽에 맞출 수 없다.
+    서로 다른 peer group 이면 그룹마다 따로 다시 bind 한다. 그룹은 `/proc/self/mountinfo` 의 `shared:N` 으로 가리고, 알 수 없으면 볼륨 전체를 한 그룹으로 본다.
   - 마운트 파드가 사라졌으면(drain, 수동 삭제) 다시 만들지 않는다. 새 stage 가 만든다.
   - 기본값은 꺼짐이다. 정적 PV 는 `volumeAttributes.remountOnRecover: "true"` 로 켠다.
 - dfuse 가 비정상 종료(`kill -9`, 종료 유예 초과)하면 컨테이너 핸들이 열린 채 남는다. 그 볼륨을 지우면 operator 가
