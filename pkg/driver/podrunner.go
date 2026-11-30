@@ -491,7 +491,7 @@ func (r *PodRunner) Recover(ctx context.Context, _ FuseSource, mountpoint string
 	cancel()
 	switch {
 	case apierrors.IsNotFound(err):
-		return fmt.Errorf("mount pod %s is gone; the repair does not create one (a new stage does)", name)
+		return fmt.Errorf("mount pod %s is gone; the repair does not create one (a pod that asks for the volume does)", name)
 	case err != nil:
 		return fmt.Errorf("get mount pod %s: %w", name, err)
 	case p.DeletionTimestamp != nil || p.Status.Phase == corev1.PodFailed || p.Status.Phase == corev1.PodSucceeded:

@@ -414,7 +414,7 @@ func readOnlyCapability(c *csi.VolumeCapability) bool {
 //
 // In pod mode a mount pod that is gone stays gone: a drain or an operator
 // removed it, and making it again would bring the mount back onto the node
-// being emptied. The next NodeStage makes one when a pod needs the volume.
+// being emptied. A pod scheduled here makes one when it asks (NodeStage, NodePublish).
 func (d *Driver) recoverOne(ctx context.Context, s *volumeState) error {
 	start := d.cfg.Fuse.Start
 	if r, ok := d.cfg.Fuse.(mountRecoverer); ok {
