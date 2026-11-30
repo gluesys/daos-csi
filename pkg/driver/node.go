@@ -545,15 +545,25 @@ func (d *Driver) unbind(dst string) error {
 	// IsLikelyNotMountPoint compares st_dev with the parent, so it cannot see a
 	// bind mount that stays on the same filesystem -- which is what dst is when
 	// the staged path is not a dfuse mount. Unmount unconditionally and accept
-	// "not mounted".
-	if err := d.cfg.Mounter.Unmount(dst); err != nil && !notMountedErr(err) {
-		return err
+	// "not mounted". A remount (bindOver) leaves the dead mount under the live
+	// one, so unmount until nothing is left.
+	for i := 0; i < maxMountLayers; i++ {
+		if err := d.cfg.Mounter.Unmount(dst); err != nil {
+			if notMountedErr(err) {
+				break
+			}
+			return err
+		}
 	}
 	if err := os.Remove(dst); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	return nil
 }
+
+// maxMountLayers bounds unbind's unmount loop: one bind plus one layer per
+// remount after a dfuse death.
+const maxMountLayers = 16
 
 // mountPodLister is the part of PodRunner orphan cleanup needs.
 type mountPodLister interface {

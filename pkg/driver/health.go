@@ -255,8 +255,7 @@ func (d *Driver) repairVolume(ctx context.Context, id string) {
 		d.setReported(s.Mount, false)
 	}
 	for _, t := range dead {
-		// bind clears the dead mount at the target first
-		if err := d.bind(s.Mount, t, s.Targets[t]); err != nil {
+		if err := d.bindOver(s.Mount, t, s.Targets[t]); err != nil {
 			if d.setReported(t, true) {
 				d.event(ctx, s.Mount, "RemountFailed", fmt.Sprintf("volume %s: cannot bind the recovered mount into %s: %v", id, t, err), true)
 			}
@@ -265,6 +264,20 @@ func (d *Driver) repairVolume(ctx context.Context, id string) {
 		d.setReported(t, false)
 		d.event(ctx, s.Mount, "Remounted", fmt.Sprintf("volume %s: dfuse is back and bound again into %s; containers see it with mountPropagation HostToContainer, files held open before stay lost", id, t), false)
 	}
+}
+
+// bindOver binds src on top of the dead mount at dst instead of replacing it.
+// A container sees its volume through a slave copy of the target mount
+// (mountPropagation HostToContainer): a mount made on top of the target
+// propagates into that copy, but unmounting the target and binding a new one
+// does not -- the container keeps the dead mount (lane B, 2026-11-30). The
+// dead layer stays under the new one; unbind takes all layers off.
+func (d *Driver) bindOver(src, dst string, readonly bool) error {
+	opts := []string{"bind"}
+	if readonly {
+		opts = append(opts, "ro")
+	}
+	return d.cfg.Mounter.Mount(src, dst, "", opts)
 }
 
 // setReported records whether a problem at path was reported, and returns true

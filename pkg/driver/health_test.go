@@ -137,10 +137,27 @@ func TestRepairBindsTheRecoveredMountAgain(t *testing.T) {
 	if n := strings.Count(strings.Join(fuse.events, "\n"), "Remounted"); n != 2 {
 		t.Fatalf("one Remounted event per target: %v", fuse.events)
 	}
+	// the new mount goes on top of the dead one: replacing it would not reach
+	// the containers' copies of the target
+	for _, tp := range targets {
+		if dead.buried[tp] != 1 || dead.unmounted[tp] {
+			t.Fatalf("%s: the recovered mount must be stacked on the dead one, not replace it: buried=%v unmounted=%v", tp, dead.buried, dead.unmounted)
+		}
+	}
 	// nothing left to do on the next pass
 	d.repairOnce(ctx)
 	if n := len(fuse.events); n != 2 {
 		t.Fatalf("a healthy volume must not produce events: %v", fuse.events)
+	}
+	// unpublish takes both layers off
+	if _, err := d.NodeUnpublishVolume(ctx, &csi.NodeUnpublishVolumeRequest{VolumeId: "pvc-1", TargetPath: targets[0]}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := dead.mounts[targets[0]]; ok || dead.dead[targets[0]] || dead.buried[targets[0]] != 0 {
+		t.Fatalf("unpublish must remove the live and the dead layer: mounts=%v dead=%v buried=%v", dead.mounts, dead.dead, dead.buried)
+	}
+	if _, err := os.Stat(targets[0]); !os.IsNotExist(err) {
+		t.Fatalf("the target directory must be gone: %v", err)
 	}
 }
 

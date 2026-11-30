@@ -416,6 +416,7 @@ type deadMounts struct {
 	*fakeMounts
 	dead      map[string]bool
 	unmounted map[string]bool
+	buried    map[string]int // dead mounts under a live one
 }
 
 func (m *deadMounts) IsLikelyNotMountPoint(p string) (bool, error) {
@@ -425,7 +426,25 @@ func (m *deadMounts) IsLikelyNotMountPoint(p string) (bool, error) {
 	return m.fakeMounts.IsLikelyNotMountPoint(p)
 }
 
+// Mount on a dead path stacks a live mount on it (bindOver); the dead one is
+// buried underneath and comes back when the live one is unmounted.
+func (m *deadMounts) Mount(source, target, fstype string, options []string) error {
+	if m.dead[target] {
+		delete(m.dead, target)
+		if m.buried == nil {
+			m.buried = map[string]int{}
+		}
+		m.buried[target]++
+	}
+	return m.fakeMounts.Mount(source, target, fstype, options)
+}
+
 func (m *deadMounts) Unmount(p string) error {
+	if !m.dead[p] && m.buried[p] > 0 {
+		m.buried[p]--
+		m.dead[p] = true
+		return nil
+	}
 	if m.dead[p] {
 		delete(m.dead, p)
 		if m.unmounted == nil {
