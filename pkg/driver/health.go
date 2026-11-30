@@ -19,6 +19,8 @@ package driver
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -59,8 +61,20 @@ const (
 
 // volumeEventer is the part of PodRunner that leaves Events about a volume.
 type volumeEventer interface {
-	VolumeEvent(ctx context.Context, mountpoint, reason, message string, warning bool)
+	VolumeEvent(ctx context.Context, mountpoint, reason, message string, warning bool) error
 }
+
+// mountRecoverer is the part of PodRunner the repair uses instead of Start: it
+// waits for the mount pod to bring dfuse back, but never creates or replaces a
+// mount pod. One that is gone was deleted on purpose (a drain, an operator),
+// and making it again would put a mount back on a node being emptied.
+type mountRecoverer interface {
+	Recover(ctx context.Context, src FuseSource, mountpoint string) error
+}
+
+// maxRepairs bounds how many volumes are repaired at once: one volume waiting
+// for its dfuse must not hold up the others.
+const maxRepairs = 4
 
 func (d *Driver) lockVolume(id string) {
 	d.volMu.Lock()
@@ -154,14 +168,28 @@ func (d *Driver) NodeGetVolumeHealth(_ context.Context, req *csi.NodeGetVolumeHe
 	return &csi.NodeGetVolumeHealthResponse{VolumeHealth: vh}, nil
 }
 
-func (d *Driver) event(ctx context.Context, mountpoint, reason, message string, warning bool) {
+// event logs and records a volume event; false when the Event could not be
+// written, so the caller reports the problem again on the next pass.
+func (d *Driver) event(ctx context.Context, mountpoint, reason, message string, warning bool) bool {
 	if warning {
 		klog.InfoS("volume problem", "reason", reason, "mountpoint", mountpoint, "message", message)
 	} else {
 		klog.InfoS("volume event", "reason", reason, "mountpoint", mountpoint, "message", message)
 	}
 	if ev, ok := d.cfg.Fuse.(volumeEventer); ok {
-		ev.VolumeEvent(ctx, mountpoint, reason, message, warning)
+		if err := ev.VolumeEvent(ctx, mountpoint, reason, message, warning); err != nil {
+			klog.InfoS("cannot record event; trying again on the next pass", "reason", reason, "mountpoint", mountpoint, "err", err)
+			return false
+		}
+	}
+	return true
+}
+
+// report sends a problem's event once: again only after it was cleared, or
+// when sending it failed.
+func (d *Driver) report(ctx context.Context, key, mountpoint, reason, message string) {
+	if d.setReported(key, true) && !d.event(ctx, mountpoint, reason, message, true) {
+		d.setReported(key, false)
 	}
 }
 
@@ -186,17 +214,45 @@ func (d *Driver) repairOnce(ctx context.Context) {
 	if err != nil {
 		return
 	}
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, maxRepairs)
 	for _, e := range entries {
 		if !strings.HasSuffix(e.Name(), ".json") {
 			continue
 		}
 		// the file name is the path form of the id; the id itself is in the state
 		s, err := d.loadState(strings.TrimSuffix(e.Name(), ".json"))
-		if err != nil || len(s.Targets) == 0 {
+		if err != nil || len(s.Targets) == 0 || !d.startRepair(s.VolumeID) {
 			continue
 		}
-		d.repairVolume(ctx, s.VolumeID)
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(id string) {
+			defer func() { <-sem; d.endRepair(id); wg.Done() }()
+			d.repairVolume(ctx, id)
+		}(s.VolumeID)
 	}
+	wg.Wait()
+}
+
+// startRepair marks a volume as being repaired; false when it already is.
+func (d *Driver) startRepair(id string) bool {
+	d.healthMu.Lock()
+	defer d.healthMu.Unlock()
+	if d.repairing == nil {
+		d.repairing = map[string]bool{}
+	}
+	if d.repairing[id] {
+		return false
+	}
+	d.repairing[id] = true
+	return true
+}
+
+func (d *Driver) endRepair(id string) {
+	d.healthMu.Lock()
+	defer d.healthMu.Unlock()
+	delete(d.repairing, id)
 }
 
 // repairVolume looks at one volume's targets under its lock, so it never races
@@ -237,28 +293,26 @@ func (d *Driver) repairVolume(ctx context.Context, id string) {
 	}
 	if !s.Remount {
 		for _, t := range dead {
-			if d.setReported(t, true) {
-				d.event(ctx, s.Mount, "MountLost", fmt.Sprintf("volume %s: dfuse ended under %s. remountOnRecover is off: recreate the pod to use the volume again", id, t), true)
-			}
+			d.report(ctx, t, s.Mount, "MountLost", fmt.Sprintf("volume %s: dfuse ended under %s. remountOnRecover is off: recreate the pod to use the volume again", id, t))
 		}
 		return
 	}
 	// the staged mount first: in pod mode the mount pod restarts dfuse by itself
-	// and Start waits for it; in process mode Start runs a new one
+	// and Recover waits for it; in process mode Start runs a new one
 	if !d.cfg.Fuse.Running(s.Mount) {
-		if err := d.cfg.Fuse.Start(ctx, s.source(), s.Mount); err != nil {
-			if d.setReported(s.Mount, true) {
-				d.event(ctx, s.Mount, "MountLost", fmt.Sprintf("volume %s: dfuse ended and has not come back yet: %v", id, err), true)
-			}
+		start := d.cfg.Fuse.Start
+		if r, ok := d.cfg.Fuse.(mountRecoverer); ok {
+			start = r.Recover
+		}
+		if err := start(ctx, s.source(), s.Mount); err != nil {
+			d.report(ctx, s.Mount, s.Mount, "MountLost", fmt.Sprintf("volume %s: dfuse ended and has not come back: %v", id, err))
 			return
 		}
 		d.setReported(s.Mount, false)
 	}
 	for _, t := range dead {
 		if err := d.bindOver(s.Mount, t, s.Targets[t]); err != nil {
-			if d.setReported(t, true) {
-				d.event(ctx, s.Mount, "RemountFailed", fmt.Sprintf("volume %s: cannot bind the recovered mount into %s: %v", id, t, err), true)
-			}
+			d.report(ctx, t, s.Mount, "RemountFailed", fmt.Sprintf("volume %s: cannot bind the recovered mount into %s: %v", id, t, err))
 			continue
 		}
 		d.setReported(t, false)
@@ -272,12 +326,32 @@ func (d *Driver) repairVolume(ctx context.Context, id string) {
 // propagates into that copy, but unmounting the target and binding a new one
 // does not -- the container keeps the dead mount (lane B, 2026-11-30). The
 // dead layer stays under the new one; unbind takes all layers off.
+//
+// A read-only target must get a mount that is read-only from the start: a bind
+// followed by a read-only remount (what "bind,ro" does) propagates the bind
+// while it is still writable, and the remount's flag does not follow it into
+// the containers' copies. So the read-only bind is made first at a private
+// path in this container's own mount namespace, and that mount -- read-only
+// already -- is bound onto the target; a bind copies the read-only flag.
 func (d *Driver) bindOver(src, dst string, readonly bool) error {
-	opts := []string{"bind"}
-	if readonly {
-		opts = append(opts, "ro")
+	if !readonly {
+		return d.cfg.Mounter.Mount(src, dst, "", []string{"bind"})
 	}
-	return d.cfg.Mounter.Mount(src, dst, "", opts)
+	h := sha256.Sum256([]byte(dst))
+	tmp := filepath.Join(d.roDir, hex.EncodeToString(h[:8]))
+	if err := os.MkdirAll(tmp, 0o700); err != nil {
+		return err
+	}
+	defer func() {
+		if err := d.cfg.Mounter.Unmount(tmp); err != nil && !notMountedErr(err) {
+			klog.InfoS("cannot unmount read-only source", "path", tmp, "err", err)
+		}
+		_ = os.Remove(tmp)
+	}()
+	if err := d.cfg.Mounter.Mount(src, tmp, "", []string{"bind", "ro"}); err != nil {
+		return fmt.Errorf("read-only bind of %s: %w", src, err)
+	}
+	return d.cfg.Mounter.Mount(tmp, dst, "", []string{"bind"})
 }
 
 // setReported records whether a problem at path was reported, and returns true

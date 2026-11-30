@@ -222,6 +222,7 @@ type fakeMounts struct {
 	mu     sync.Mutex
 	mounts map[string]string   // target -> source
 	opts   map[string][]string // target -> mount options
+	calls  []string            // "source -> target opts", in order
 }
 
 func newFakeMounts() *fakeMounts {
@@ -233,6 +234,7 @@ func (m *fakeMounts) Mount(source, target, _ string, options []string) error {
 	defer m.mu.Unlock()
 	m.mounts[target] = source
 	m.opts[target] = options
+	m.calls = append(m.calls, source+" -> "+target+" "+strings.Join(options, ","))
 	return nil
 }
 

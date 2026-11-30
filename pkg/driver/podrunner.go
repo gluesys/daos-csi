@@ -110,20 +110,24 @@ done
 // pods and mount pods at the same time; a mount pod that stops first takes the
 // mount from under applications still writing as they shut down. So the hook
 // waits while any pod under kubelet's pods directory still has a bind of this
-// mount: same device number in mountinfo(5), which the pod sees through its
-// read-only HostToContainer view of kubelet's directory. It gives up after $3
+// mount: same device number in mountinfo(5), with its \040 escapes decoded,
+// which the pod sees through its read-only HostToContainer view of kubelet's
+// directory. It gives up after $3
 // seconds; the pod's grace period is that plus what the stop needs. On a
 // normal unstage every bind is gone already and it returns at once. $1 is the
 // mountpoint, $2 kubelet's pods directory with a trailing slash.
 const drainScript = `mp="$1"; pods="$2"; wait="$3"; mi="${MOUNTINFO:-/proc/self/mountinfo}"
 dev=
-while read -r _ _ d _ at _; do [ "$at" = "$mp" ] && dev="$d"; done < "$mi"
+unesc() { case "$1" in *\\*) printf '%b' "$1" ;; *) printf '%s' "$1" ;; esac; }
+while read -r _ _ d _ at _; do [ "$(unesc "$at")" = "$mp" ] && dev="$d"; done < "$mi"
 [ -n "$dev" ] || exit 0
 end=$(( $(date +%s) + wait ))
 while :; do
   bound=
   while read -r _ _ d _ at _; do
-    case "$at" in "$pods"*) [ "$d" = "$dev" ] && bound="$at" ;; esac
+    [ "$d" = "$dev" ] || continue
+    at=$(unesc "$at")
+    case "$at" in "$pods"*) bound="$at" ;; esac
   done < "$mi"
   [ -n "$bound" ] || exit 0
   if [ "$(date +%s)" -ge "$end" ]; then
@@ -450,7 +454,7 @@ func (r *PodRunner) removeDirWhenGone(name, mountpoint string) {
 // VolumeEvent leaves an Event on the volume's mount pod: the node plugin may
 // only write in its own namespace (ADR-csi-002 §3), and the mount pod is the
 // object an operator looks at for one volume's dfuse.
-func (r *PodRunner) VolumeEvent(ctx context.Context, mountpoint, reason, message string, warning bool) {
+func (r *PodRunner) VolumeEvent(ctx context.Context, mountpoint, reason, message string, warning bool) error {
 	ctx, cancel := r.apiContext(ctx)
 	defer cancel()
 	name := r.PodName(mountpoint)
@@ -470,9 +474,33 @@ func (r *PodRunner) VolumeEvent(ctx context.Context, mountpoint, reason, message
 		Source:              corev1.EventSource{Component: "daos-csi-node", Host: r.NodeName},
 		ReportingController: "daos-csi-node", ReportingInstance: r.NodeName,
 	}
-	if _, err := r.Client.CoreV1().Events(r.Namespace).Create(ctx, ev, metav1.CreateOptions{}); err != nil {
-		klog.InfoS("cannot record event", "pod", name, "reason", reason, "err", err)
+	_, err := r.Client.CoreV1().Events(r.Namespace).Create(ctx, ev, metav1.CreateOptions{})
+	return err
+}
+
+// Recover waits for the mount pod of mountpoint to bring its dfuse back. It
+// never creates or replaces the pod: the repair must not undo a drain or an
+// operator who deleted it.
+func (r *PodRunner) Recover(ctx context.Context, _ FuseSource, mountpoint string) error {
+	l := r.lockFor(mountpoint)
+	l.Lock()
+	defer l.Unlock()
+	name := r.PodName(mountpoint)
+	actx, cancel := r.apiContext(ctx)
+	p, err := r.Client.CoreV1().Pods(r.Namespace).Get(actx, name, metav1.GetOptions{})
+	cancel()
+	switch {
+	case apierrors.IsNotFound(err):
+		return fmt.Errorf("mount pod %s is gone; the repair does not create one (a new stage does)", name)
+	case err != nil:
+		return fmt.Errorf("get mount pod %s: %w", name, err)
+	case p.DeletionTimestamp != nil || p.Status.Phase == corev1.PodFailed || p.Status.Phase == corev1.PodSucceeded:
+		return fmt.Errorf("mount pod %s is stopping or ended (%s); the repair does not replace it", name, p.Status.Phase)
 	}
+	if r.mounted(mountpoint) {
+		return nil
+	}
+	return r.waitMounted(ctx, name, mountpoint)
 }
 
 // apiContext bounds one API call by APITimeout unless the caller's deadline is sooner.

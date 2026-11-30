@@ -79,7 +79,29 @@ func (d *Driver) saveState(s volumeState) error {
 		return err
 	}
 	b, _ := json.Marshal(s)
-	return os.WriteFile(d.statePath(s.VolumeID), b, 0o600)
+	// a new file renamed over the old one: a failed write must not leave a
+	// truncated record, which recovery would skip
+	f, err := os.CreateTemp(filepath.Dir(d.statePath(s.VolumeID)), ".state-*")
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(b)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Chmod(f.Name(), 0o600)
+	}
+	if err == nil {
+		err = os.Rename(f.Name(), d.statePath(s.VolumeID))
+	}
+	if err != nil {
+		_ = os.Remove(f.Name())
+	}
+	return err
 }
 
 func (d *Driver) loadState(id string) (*volumeState, error) {

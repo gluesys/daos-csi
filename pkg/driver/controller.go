@@ -107,6 +107,10 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 			return nil, status.Errorf(codes.InvalidArgument, "unsupported access mode %s", c.GetAccessMode().GetMode())
 		}
 	}
+	remount, err := boolParam(req.GetParameters(), ParamRemountOnRecover)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
 	// A volume from a snapshot: read-only access is the snapshot itself (no copy);
 	// any writable access mode makes a new container daos-operator fills with a
 	// copy of the snapshot (DaosContainer spec.restoreFrom).
@@ -121,7 +125,11 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 			readOnly = readOnly && readOnlyCapability(c)
 		}
 		if readOnly {
-			return d.volumeFromSnapshot(ctx, req, snap.GetSnapshotId())
+			resp, err := d.volumeFromSnapshot(ctx, req, snap.GetSnapshotId())
+			if err == nil && remount {
+				resp.Volume.VolumeContext[ctxRemount] = "true"
+			}
+			return resp, err
 		}
 		restoreNS, restoreFrom = d.splitID(snap.GetSnapshotId())
 		st, err := d.cfg.Containers.GetSnapshot(ctx, restoreNS, restoreFrom)
@@ -169,10 +177,6 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 		spec.RedundancyFac = &rf
 	}
 	owner, err := rootOwnerFrom(p, d.pvcAnnotations(ctx, p))
-	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
-	}
-	remount, err := boolParam(p, ParamRemountOnRecover)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}

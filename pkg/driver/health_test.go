@@ -19,6 +19,7 @@ package driver
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -39,12 +40,18 @@ type eventFuse struct {
 	*fakeFuse
 	mu     sync.Mutex
 	events []string // "reason mountpoint"
+	failEv int      // the next N events fail (API server away)
 }
 
-func (f *eventFuse) VolumeEvent(_ context.Context, mountpoint, reason, _ string, _ bool) {
+func (f *eventFuse) VolumeEvent(_ context.Context, mountpoint, reason, _ string, _ bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.failEv > 0 {
+		f.failEv--
+		return fmt.Errorf("events is forbidden")
+	}
 	f.events = append(f.events, reason+" "+mountpoint)
+	return nil
 }
 
 // healthSetup stages pvc-1 (remountOnRecover as given) and publishes it to two
@@ -124,14 +131,23 @@ func TestRepairBindsTheRecoveredMountAgain(t *testing.T) {
 		t.Fatalf("the staged mount must be brought back first: running=%v starts=%d", fuse.Running(mnt), fuse.starts)
 	}
 	for _, tp := range targets {
-		if dead.dead[tp] || dead.mounts[tp] != mnt {
+		if _, ok := dead.mounts[tp]; dead.dead[tp] || !ok {
 			t.Fatalf("%s must be bound to the recovered mount: dead=%v mounts=%v", tp, dead.dead, dead.mounts)
 		}
 	}
-	if ro := strings.Join(dead.opts[targets[1]], ","); !strings.Contains(ro, "ro") {
-		t.Fatalf("a read-only target must stay read-only: %s", ro)
+	// a read-only target gets a mount that is read-only before it reaches the
+	// target: bind,ro at a private path, then a plain bind of that onto the target
+	src := dead.mounts[targets[1]]
+	if !strings.HasPrefix(src, d.roDir) || strings.Join(dead.opts[targets[1]], ",") != "bind" {
+		t.Fatalf("read-only target must be bound from the private read-only mount: %s %v", src, dead.opts[targets[1]])
 	}
-	if strings.Contains(strings.Join(dead.opts[targets[0]], ","), "ro") {
+	if !strings.Contains(strings.Join(dead.calls, "\n"), mnt+" -> "+src+" bind,ro") {
+		t.Fatalf("the private mount must be a read-only bind of the recovered mount: %v", dead.calls)
+	}
+	if _, ok := dead.mounts[src]; ok {
+		t.Fatal("the private read-only mount must be unmounted afterwards")
+	}
+	if dead.mounts[targets[0]] != mnt || strings.Join(dead.opts[targets[0]], ",") != "bind" {
 		t.Fatalf("a writable target must stay writable: %v", dead.opts[targets[0]])
 	}
 	if n := strings.Count(strings.Join(fuse.events, "\n"), "Remounted"); n != 2 {
@@ -222,8 +238,8 @@ func TestRepairForgetsTargetsThatAreGone(t *testing.T) {
 	if s, _ := d.loadState("pvc-1"); len(s.Targets) != 1 {
 		t.Fatalf("a target that is gone must be forgotten: %+v", s.Targets)
 	}
-	if dead.mounts[targets[1]] != d.stagePath("pvc-1") {
-		t.Fatal("the other target must still be repaired")
+	if dead.dead[targets[1]] || !strings.HasPrefix(dead.mounts[targets[1]], d.roDir) {
+		t.Fatalf("the other (read-only) target must still be repaired: %v", dead.mounts)
 	}
 }
 
@@ -432,5 +448,192 @@ func TestDrainScriptGivesUpAfterTheWait(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the hook must stop waiting after its limit")
+	}
+}
+
+func TestRepairSendsAFailedEventAgain(t *testing.T) {
+	ctx := context.Background()
+	d, fuse, dead, targets := healthSetup(t, false)
+	killDfuse(d, fuse, dead, targets[:1])
+	fuse.failEv = 1
+	d.repairOnce(ctx)
+	if len(fuse.events) != 0 {
+		t.Fatalf("the first event failed: %v", fuse.events)
+	}
+	d.repairOnce(ctx)
+	d.repairOnce(ctx)
+	if len(fuse.events) != 1 || !strings.HasPrefix(fuse.events[0], "MountLost ") {
+		t.Fatalf("an event that could not be written must be sent once on a later pass: %v", fuse.events)
+	}
+}
+
+// blockFuse is a fakeFuse whose Start for one mountpoint waits until released.
+type blockFuse struct {
+	*eventFuse
+	block   string
+	release chan struct{}
+}
+
+func (f *blockFuse) Start(ctx context.Context, src FuseSource, mp string) error {
+	if mp == f.block {
+		<-f.release
+	}
+	return f.eventFuse.Start(ctx, src, mp)
+}
+
+func TestOneSlowVolumeDoesNotHoldUpTheOthers(t *testing.T) {
+	ctx := context.Background()
+	d, fuse, dead, targets := healthSetup(t, true)
+	// a second volume, without remount, published to its own target
+	vc := map[string]string{ctxPool: "kv", ctxContainer: "pvc-2"}
+	if _, err := d.NodeStageVolume(ctx, &csi.NodeStageVolumeRequest{VolumeId: "pvc-2", StagingTargetPath: "/s2", VolumeCapability: rwx(), VolumeContext: vc}); err != nil {
+		t.Fatal(err)
+	}
+	t2 := filepath.Join(t.TempDir(), "t2")
+	if _, err := d.NodePublishVolume(ctx, &csi.NodePublishVolumeRequest{VolumeId: "pvc-2", StagingTargetPath: "/s2", TargetPath: t2, VolumeCapability: rwx()}); err != nil {
+		t.Fatal(err)
+	}
+	killDfuse(d, fuse, dead, targets)
+	dead.dead[t2] = true
+	bf := &blockFuse{eventFuse: fuse, block: d.stagePath("pvc-1"), release: make(chan struct{})}
+	d.cfg.Fuse = bf
+	done := make(chan struct{})
+	go func() { d.repairOnce(ctx); close(done) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		fuse.mu.Lock()
+		got := strings.Join(fuse.events, "\n")
+		fuse.mu.Unlock()
+		if strings.Contains(got, "MountLost "+d.stagePath("pvc-2")) {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(bf.release)
+			t.Fatalf("pvc-2 must be reported while pvc-1 waits for its dfuse: %v", got)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// a second pass meanwhile does not start pvc-1 twice
+	if d.startRepair("pvc-1") {
+		t.Fatal("pvc-1 is being repaired; a second repair must not start")
+	}
+	close(bf.release)
+	<-done
+	for _, tp := range targets {
+		if dead.dead[tp] {
+			t.Fatal("pvc-1 must be repaired once its dfuse is back")
+		}
+	}
+}
+
+func TestPodRunnerRecoverNeverCreatesAMountPod(t *testing.T) {
+	ctx := context.Background()
+	mounts := newFakeMounts()
+	r, cs := newTestPodRunner(mounts)
+	mp := "/var/lib/daos-csi/mounts/pvc-1"
+	if err := r.Recover(ctx, FuseSource{Pool: "pu", Container: "cu"}, mp); err == nil || !strings.Contains(err.Error(), "gone") {
+		t.Fatalf("a drained (deleted) mount pod must not come back through the repair: %v", err)
+	}
+	if n := countActions(cs, "create"); n != 0 {
+		t.Fatalf("Recover created %d pods", n)
+	}
+	// a live one whose dfuse is back is fine
+	mounts.mounts[mp] = "dfuse"
+	if err := r.Start(ctx, FuseSource{Pool: "pu", Container: "cu"}, mp); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Recover(ctx, FuseSource{Pool: "pu", Container: "cu"}, mp); err != nil {
+		t.Fatal(err)
+	}
+	// one being deleted is not replaced
+	p, _ := cs.CoreV1().Pods("daos-system").Get(ctx, r.PodName(mp), metav1.GetOptions{})
+	now := metav1.Now()
+	p.DeletionTimestamp = &now
+	if _, err := cs.CoreV1().Pods("daos-system").Update(ctx, p, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	delete(mounts.mounts, mp)
+	creates := countActions(cs, "create")
+	if err := r.Recover(ctx, FuseSource{Pool: "pu", Container: "cu"}, mp); err == nil {
+		t.Fatal("a stopping mount pod must not be waited on or replaced")
+	}
+	if countActions(cs, "create") != creates || countActions(cs, "delete") != 0 {
+		t.Fatal("Recover must neither create nor delete pods")
+	}
+}
+
+func TestCreateVolumeFromSnapshotCarriesRemountOnRecover(t *testing.T) {
+	ctx := context.Background()
+	crs := newFakeCRs()
+	d := newTestDriver(t, crs, newFakeFuse(), newFakeMounts())
+	if _, err := d.CreateVolume(ctx, &csi.CreateVolumeRequest{Name: "pvc-src", VolumeCapabilities: []*csi.VolumeCapability{rwx()}, Parameters: map[string]string{ParamPool: "kv"}}); err != nil {
+		t.Fatal(err)
+	}
+	short, cancel := context.WithTimeout(ctx, time.Second)
+	_, _ = d.CreateSnapshot(short, &csi.CreateSnapshotRequest{SourceVolumeId: "pvc-src", Name: "snap-1"})
+	cancel()
+	crs.takeSnapshot("daos-csi", "snap-1", "123")
+	src := &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Snapshot{Snapshot: &csi.VolumeContentSource_SnapshotSource{SnapshotId: "snap-1"}}}
+	resp, err := d.CreateVolume(ctx, &csi.CreateVolumeRequest{Name: "pvc-view", VolumeCapabilities: []*csi.VolumeCapability{rox()}, VolumeContentSource: src,
+		Parameters: map[string]string{ParamPool: "kv", ParamRemountOnRecover: "true"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Volume.VolumeContext[ctxRemount] != "true" {
+		t.Fatalf("a read-only snapshot volume must carry remountOnRecover: %v", resp.Volume.VolumeContext)
+	}
+	if _, err := d.CreateVolume(ctx, &csi.CreateVolumeRequest{Name: "pvc-view2", VolumeCapabilities: []*csi.VolumeCapability{rox()}, VolumeContentSource: src,
+		Parameters: map[string]string{ParamPool: "kv", ParamRemountOnRecover: "yes"}}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("a bad value must be refused before anything is recorded: %v", err)
+	}
+}
+
+func TestStateSaveFailureKeepsTheOldRecord(t *testing.T) {
+	ctx := context.Background()
+	d, _, _, targets := healthSetup(t, true)
+	dir := filepath.Dir(d.statePath("pvc-1"))
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(dir, 0o755)
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	_, err := d.NodeUnpublishVolume(ctx, &csi.NodeUnpublishVolumeRequest{VolumeId: "pvc-1", TargetPath: targets[0]})
+	if status.Code(err) != codes.Internal {
+		t.Fatalf("a state that cannot be written must fail the call: %v", err)
+	}
+	s, err := d.loadState("pvc-1")
+	if err != nil || s.Pool != "kv" || len(s.Targets) != 2 {
+		t.Fatalf("the old record must be intact: %+v %v", s, err)
+	}
+}
+
+func TestDrainScriptReadsEscapedPaths(t *testing.T) {
+	mi := filepath.Join(t.TempDir(), "mountinfo")
+	staged := "40 30 0:77 / /var/lib/daos\\040csi/mounts/pvc-1 rw - fuse.daos dfuse rw\n"
+	bound := "41 30 0:77 / /var/lib/kube\\040let/pods/u1/volumes/kubernetes.io~csi/pv/mount rw - fuse.daos dfuse rw\n"
+	if err := os.WriteFile(mi, []byte(staged+bound), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("/bin/sh", "-c", drainScript, "dfuse-drain", "/var/lib/daos csi/mounts/pvc-1", "/var/lib/kube let/pods/", "30")
+	cmd.Env = append(os.Environ(), "MOUNTINFO="+mi)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		t.Fatalf("paths with spaces must still be matched, so the hook waits: %v", err)
+	case <-time.After(1500 * time.Millisecond):
+	}
+	if err := os.WriteFile(mi, []byte(staged), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the hook must return once the bind is gone")
 	}
 }

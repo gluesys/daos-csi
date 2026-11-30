@@ -105,6 +105,10 @@ type Driver struct {
 	repairInterval time.Duration
 	healthMu       sync.Mutex
 	reported       map[string]bool
+	repairing      map[string]bool
+	// roDir holds the private read-only binds a remount of a read-only target
+	// goes through (health.go bindOver); in this process's mount namespace
+	roDir string
 }
 
 // New validates the config and returns a Driver.
@@ -136,7 +140,7 @@ func New(cfg Config) (*Driver, error) {
 		cfg.KubeletDir = "/var/lib/kubelet"
 	}
 	return &Driver{cfg: cfg, stat: os.Stat, chown: os.Chown, chmod: os.Chmod, getxattr: getXattr, setxattr: setXattr, mountinfo: "/proc/self/mountinfo",
-		recoveryRetries: 10, recoveryInterval: 30 * time.Second}, nil
+		recoveryRetries: 10, recoveryInterval: 30 * time.Second, roDir: filepath.Join(os.TempDir(), "daos-csi-ro")}, nil
 }
 
 // Run serves until ctx is cancelled.
