@@ -421,5 +421,8 @@ PVC 는 `remountOnRecover` 를 켠 것과 끈 것 두 개다. 앱 파드는 0.5�
 | 쓰기 + 읽기 전용 | 다시 bind 하지 않음, `RemountRefused` 두 건, 두 파드 모두 ENOTCONN 유지 |
 | 읽기 전용 둘 | 둘 다 회복, 쓰기는 `Read-only file system`, 읽기 정상, 파드마다 층 하나 추가 |
 | 쓰기 둘 | 둘 다 회복, 쓰기·읽기 정상, 파드마다 층 하나 추가 |
+
+peer group 기준 재실기(d742e57)도 세 경우 모두 같았다. 플러그인 컨테이너의 mountinfo 에서 두 파드의 target 은 모두 `shared:535` 였고(staging 은 `shared:536`),
+그래서 쓰기 + 읽기 전용은 실제 그룹 비교로 거부됐다.
 - **볼륨 삭제가 `DER_BUSY` 로 걸렸다.** `kill -9` 로 죽인 dfuse 와, 상한을 넘겨 신호로 끝난 dfuse 가 컨테이너 핸들을 연 채 사라졌기 때문이다(부록 B-2 와 같은 성질).
   `dmg pool evict` 뒤 두 컨테이너가 바로 파기됐다. dfuse 가 비정상 종료한 볼륨을 지울 때의 운영 절차로 README 에 적는다.
