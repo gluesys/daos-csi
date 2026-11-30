@@ -386,8 +386,8 @@ e2e 에는 앞의 두 줄을 회귀 시험으로 넣는다. → daos-operator e2
 - **다시 bind 는 peer group 마다 한 번이다.** 한 마운트를 bind 한 target 들은 하나의 peer group 이다. 그래서 그중 하나 위에 올린 마운트가 나머지 target 과 그 컨테이너에 모두 전파된다.
   - 리뷰 반영 실기에서 읽기 전용 파드와 쓰기 파드가 둘 다 두 층을 받았다. 맨 위가 쓰기 층이라 **읽기 전용 파드가 쓸 수 있었다.**
   - 그래서 그룹마다 한 번만 올리고, 나머지 target 이 살아났는지 확인한다.
-  - 그룹은 각 target 맨 위 마운트의 `shared:N`(mountinfo)으로 가린다. 한 그룹 위에 올린 마운트는 그 slave 그룹(`master:N`)에도 전파되므로, mountinfo 전체에서 master/slave 로 이어진 그룹은 하나로 묶는다(전이적). mountinfo 를 못 읽거나, 빠졌거나 `shared` 가 없는 target 이 있으면 볼륨 전체를 한 그룹으로 본다(모르면 전파된다고 본다).
-  - 한 그룹 안에 읽기 전용과 쓰기 target 이 섞여 있으면 다시 bind 하지 않고 `RemountRefused` 를 남긴다. 한 번의 마운트로는 두 쪽 모두에 맞출 수 없다.
+  - 그룹은 각 target 맨 위 마운트의 `shared:N`(mountinfo)으로 가린다. 한 그룹 위에 올린 마운트는 그 slave 그룹(`master:N`)에도 전파된다. 그래서 mountinfo 전체의 master→slave 관계를 따라 닿는 범위(전이적, 타깃이 아닌 마운트 경유 포함)를 구하고, 그 안에 반대 모드 target 이 있으면 거부한다. 전파는 slave 에서 master 로, 형제 slave 그룹 사이로는 가지 않으므로 그쪽은 각자 다시 bind 한다. mountinfo 를 못 읽거나, 빠졌거나 `shared` 가 없는 target 이 있으면 볼륨 전체를 한 그룹으로 본다(모르면 전파된다고 본다).
+  - 닿는 범위 안에 읽기 전용과 쓰기 target 이 섞여 있으면 다시 bind 하지 않고 `RemountRefused` 를 남긴다. 한 번의 마운트로는 두 쪽 모두에 맞출 수 없다.
     살아 있는 target 도 센다. 검사 도중 dfuse 가 죽으면 읽기 전용 target 은 살아 있다고 보였어도 같은 그룹이라 쓰기 층을 받는다.
   - 서로 다른 그룹은 각자의 모드로 따로 다시 bind 한다.
 - **읽기 전용 target 은 처음부터 읽기 전용인 마운트를 올린다.** `bind,ro` 는 bind 한 뒤 읽기 전용으로 remount 한다. 그런데 bind 는 쓰기 가능한 상태로 전파되고, remount 플래그는 복사본에 전파되지 않는다.

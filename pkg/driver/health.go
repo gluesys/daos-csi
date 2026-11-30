@@ -299,40 +299,45 @@ func (d *Driver) repairVolume(ctx context.Context, id string) {
 		return
 	}
 	// A mount made on top of a target propagates onto every member of the
-	// target's peer group and into their containers, live members included
-	// (dfuse may die between our stats). So targets go by their real peer
-	// group, and a group that holds read-only and writable targets gets no
-	// remount: no single one is right for both, and a writable layer would
-	// reach the read-only pods. Groups unknown: the whole volume is one group.
-	groups := d.peerGroups(s.Targets)
+	// target's peer group, into the slave groups below it, and into their
+	// containers, live members included (dfuse may die between our stats).
+	// So a remount at a group is refused when anything it reaches holds a
+	// target of the other mode: a writable layer would reach read-only pods.
+	// Propagation unknown: the whole volume is one group.
+	prop := d.propagation(s.Targets)
 	type group struct {
-		dead  []string
-		ro    bool
-		mixed bool
-		seen  bool
+		node string
+		dead []string
 	}
-	byID := map[string]*group{}
-	for t, ro := range s.Targets {
-		g := byID[groups[t]]
-		if g == nil {
-			g = &group{ro: ro}
-			byID[groups[t]] = g
-		}
-		g.mixed = g.mixed || g.ro != ro
-	}
+	byNode := map[string]*group{}
 	var todo []*group
 	for _, t := range dead {
-		g := byID[groups[t]]
-		g.dead = append(g.dead, t)
-		if !g.seen {
-			g.seen = true
+		n := prop.node[t]
+		g := byNode[n]
+		if g == nil {
+			g = &group{node: n}
+			byNode[n] = g
 			todo = append(todo, g)
 		}
+		g.dead = append(g.dead, t)
 	}
-	var ok []*group
+	type plan struct {
+		dead []string
+		ro   bool
+	}
+	var ok []plan
 	for _, g := range todo {
-		if !g.mixed {
-			ok = append(ok, g)
+		ro := s.Targets[g.dead[0]]
+		reach := prop.reach(g.node)
+		mixed := false
+		for t, tro := range s.Targets {
+			if reach[prop.node[t]] && tro != ro {
+				mixed = true
+				break
+			}
+		}
+		if !mixed {
+			ok = append(ok, plan{g.dead, ro})
 			continue
 		}
 		for _, t := range g.dead {
@@ -355,8 +360,15 @@ func (d *Driver) repairVolume(ctx context.Context, id string) {
 		}
 		d.setReported(s.Mount, false)
 	}
-	for _, g := range ok {
-		d.remountGroup(ctx, id, s.Mount, g.dead, g.ro)
+	for _, p := range ok {
+		// a group above may have brought these back already
+		var still []string
+		for _, t := range p.dead {
+			if _, err := d.stat(t); err != nil {
+				still = append(still, t)
+			}
+		}
+		d.remountGroup(ctx, id, s.Mount, still, p.ro)
 	}
 }
 
@@ -391,80 +403,90 @@ func (d *Driver) remountGroup(ctx context.Context, id, mnt string, dead []string
 	}
 }
 
-// peerGroups names the propagation group of the topmost mount at each target,
-// from mountinfo(5). A mount made on a target reaches its peer group
-// ("shared:N") and every group that is a slave of it ("master:N"), slaves of
-// those included; so peer groups joined by a master/slave link, anywhere in
-// mountinfo, count as one group. When mountinfo cannot be read, a target is
-// not in it or has neither field (this namespace may not see its
-// propagation), every target gets the same name: nothing is known, so
-// anything may reach anything.
-func (d *Driver) peerGroups(targets map[string]bool) map[string]string {
-	all := func() map[string]string {
-		out := map[string]string{}
-		for t := range targets {
-			out[t] = "volume"
+// mountPropagation is what mountinfo(5) tells about where a mount made on a
+// target goes: node names each target's peer group ("shared:N"; a target that
+// is only a slave is a node of its own), and down links a peer group to the
+// groups and slave-only mounts that receive from it ("master:N").
+type mountPropagation struct {
+	node map[string]string
+	down map[string][]string
+}
+
+// reach is every node a mount made at n arrives at: n and, transitively,
+// everything below it. Propagation never goes from a slave up to its master.
+func (p mountPropagation) reach(n string) map[string]bool {
+	seen := map[string]bool{n: true}
+	stack := []string{n}
+	for len(stack) > 0 {
+		x := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		for _, y := range p.down[x] {
+			if !seen[y] {
+				seen[y] = true
+				stack = append(stack, y)
+			}
 		}
-		return out
+	}
+	return seen
+}
+
+// propagation reads mountinfo for the topmost mount at each target and every
+// master/slave link, through any mount. When mountinfo cannot be read, a
+// target is not in it or has neither field (this namespace may not see its
+// propagation), every target is put in one node: nothing is known, so
+// anything may reach anything.
+func (d *Driver) propagation(targets map[string]bool) mountPropagation {
+	all := func() mountPropagation {
+		p := mountPropagation{node: map[string]string{}}
+		for t := range targets {
+			p.node[t] = "volume"
+		}
+		return p
 	}
 	f, err := os.Open(d.mountinfo)
 	if err != nil {
 		return all()
 	}
 	defer f.Close()
-	parent := map[string]string{}
-	var find func(string) string
-	find = func(x string) string {
-		if p, ok := parent[x]; ok && p != x {
-			r := find(p)
-			parent[x] = r
-			return r
-		}
-		parent[x] = x
-		return x
-	}
-	top := map[string]string{}
+	p := mountPropagation{node: map[string]string{}, down: map[string][]string{}}
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		fields := strings.Fields(sc.Text())
 		if len(fields) < 7 {
 			continue
 		}
-		var ids []string
+		mp := strings.ReplaceAll(fields[4], `\040`, " ")
+		shared, master := "", ""
 		for _, o := range fields[6:] {
 			if o == "-" {
 				break
 			}
 			if n, ok := strings.CutPrefix(o, "shared:"); ok {
-				ids = append(ids, n)
+				shared = "shared:" + n
 			} else if n, ok := strings.CutPrefix(o, "master:"); ok {
-				ids = append(ids, n)
+				master = "shared:" + n
 			}
 		}
-		for _, id := range ids[min(1, len(ids)):] {
-			parent[find(id)] = find(ids[0])
+		self := shared
+		if self == "" && master != "" {
+			self = "slave:" + mp
 		}
-		mp := strings.ReplaceAll(fields[4], `\040`, " ")
-		if _, ok := targets[mp]; !ok {
-			continue
+		if master != "" {
+			p.down[master] = append(p.down[master], self)
 		}
-		g := ""
-		if len(ids) > 0 {
-			g = ids[0]
+		if _, ok := targets[mp]; ok {
+			p.node[mp] = self // later lines are mounted on top of earlier ones
 		}
-		top[mp] = g // later lines are mounted on top of earlier ones
 	}
-	if sc.Err() != nil || len(top) != len(targets) {
+	if sc.Err() != nil || len(p.node) != len(targets) {
 		return all()
 	}
-	out := map[string]string{}
-	for t, g := range top {
-		if g == "" {
+	for _, n := range p.node {
+		if n == "" {
 			return all()
 		}
-		out[t] = "group:" + find(g)
 	}
-	return out
+	return p
 }
 
 // bindOver binds src on top of the dead mount at dst instead of replacing it.

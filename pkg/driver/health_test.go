@@ -749,11 +749,11 @@ func TestRepairRemountsSeparatePeerGroupsEachInItsMode(t *testing.T) {
 	}
 }
 
-func TestPeerGroupsFromMountinfo(t *testing.T) {
+func TestPropagationFromMountinfo(t *testing.T) {
 	d := &Driver{}
 	dir := t.TempDir()
 	a, b, c := filepath.Join(dir, "a"), filepath.Join(dir, "b b"), filepath.Join(dir, "c")
-	e, f := filepath.Join(dir, "e"), filepath.Join(dir, "f")
+	e, f, g := filepath.Join(dir, "e"), filepath.Join(dir, "f"), filepath.Join(dir, "g")
 	mi := filepath.Join(dir, "mountinfo")
 	lines := []string{
 		"10 1 0:61 / " + a + " rw shared:5 - fuse.daos dfuse rw",
@@ -761,39 +761,73 @@ func TestPeerGroupsFromMountinfo(t *testing.T) {
 		"12 1 0:61 / " + c + " rw shared:20 - fuse.daos dfuse rw",
 		"13 12 0:62 / " + c + " rw shared:9 master:5 - fuse.daos dfuse rw", // stacked on top, a slave of 5
 		"14 1 0:63 / /elsewhere rw shared:30 master:9 - xfs /dev/x rw",     // not a target: 30 is a slave of 9
-		"15 1 0:63 / " + e + " rw master:30 - fuse.daos dfuse rw",          // a slave of 30, so of 5 too
+		"15 1 0:63 / " + e + " rw master:30 - fuse.daos dfuse rw",          // a slave of 30, so below 5 too
 		"16 1 0:64 / " + f + " rw shared:40 - fuse.daos dfuse rw",          // unrelated
+		"17 1 0:65 / " + g + " rw shared:41 master:5 - fuse.daos dfuse rw", // a sibling of c: also below 5
 	}
 	if err := os.WriteFile(mi, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	d.mountinfo = mi
-	got := d.peerGroups(map[string]bool{a: false, b: true, c: false, e: true, f: false})
-	if got[a] == "" || got[b] != got[a] || got[c] != got[a] || got[e] != got[a] {
-		t.Fatalf("peer groups joined by master/slave links, through any mount, are one group: %v", got)
+	p := d.propagation(map[string]bool{a: false, b: true, c: false, e: true, f: false, g: true})
+	if p.node[a] != "shared:5" || p.node[b] != "shared:5" || p.node[c] != "shared:9" || p.node[g] != "shared:41" {
+		t.Fatalf("each target's node is the peer group of its topmost mount: %v", p.node)
 	}
-	if got[f] == "" || got[f] == got[a] {
-		t.Fatalf("an unrelated peer group stays apart: %v", got)
+	down := p.reach("shared:5")
+	for _, x := range []string{a, c, e, g} {
+		if !down[p.node[x]] {
+			t.Fatalf("a mount at 5 reaches %s through master links: %v", x, down)
+		}
 	}
-	got = d.peerGroups(map[string]bool{a: false, filepath.Join(dir, "missing"): true})
-	if got[a] != "volume" || len(got) != 2 {
-		t.Fatalf("a target missing from mountinfo puts all in one group: %v", got)
+	if down[p.node[f]] {
+		t.Fatalf("an unrelated peer group is not reached: %v", down)
+	}
+	if r := p.reach(p.node[c]); r["shared:5"] || r[p.node[g]] || !r[p.node[e]] {
+		t.Fatalf("a mount at a slave goes only down, not up to its master or to a sibling: %v", r)
+	}
+	p = d.propagation(map[string]bool{a: false, filepath.Join(dir, "missing"): true})
+	if p.node[a] != "volume" || len(p.node) != 2 {
+		t.Fatalf("a target missing from mountinfo puts all in one node: %v", p.node)
 	}
 	if err := os.WriteFile(mi, []byte(lines[0]+"\n13 1 0:61 / "+c+" rw - fuse.daos dfuse rw\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if got := d.peerGroups(map[string]bool{a: false, c: true}); got[a] != "volume" || got[c] != "volume" {
-		t.Fatalf("a target without a shared field puts all in one group: %v", got)
+	if p := d.propagation(map[string]bool{a: false, c: true}); p.node[a] != "volume" || p.node[c] != "volume" {
+		t.Fatalf("a target without propagation fields puts all in one node: %v", p.node)
 	}
 	d.mountinfo = filepath.Join(dir, "none")
-	if got := d.peerGroups(map[string]bool{a: false}); got[a] != "volume" {
-		t.Fatalf("unreadable mountinfo puts all in one group: %v", got)
+	if p := d.propagation(map[string]bool{a: false}); p.node[a] != "volume" {
+		t.Fatalf("unreadable mountinfo puts all in one node: %v", p.node)
 	}
 }
 
-// A slave group of the writable target's peer group receives what is mounted
-// on it: a read-only target there must stop the writable remount.
-func TestRepairRefusesWhenTheWritableGroupReachesAReadOnlySlave(t *testing.T) {
+// Two slave groups of one master do not reach each other: a read-only and a
+// writable sibling are each remounted in their own mode.
+func TestRepairRemountsSiblingSlaveGroupsEachInItsMode(t *testing.T) {
+	ctx := context.Background()
+	d, fuse, dead, targets := healthSetup(t, true, false, true)
+	mnt := d.stagePath("pvc-1")
+	writeMountinfo(t, d, map[string]string{targets[0]: "7 master:3", targets[1]: "8 master:3"})
+	killDfuse(d, fuse, dead, targets)
+	dead.group[targets[1]] = "2"
+	d.repairOnce(ctx)
+	if dead.dead[targets[0]] || dead.dead[targets[1]] {
+		t.Fatalf("both siblings must be repaired: %v events %v", dead.dead, fuse.events)
+	}
+	if dead.mounts[targets[0]] != mnt || strings.Join(dead.opts[targets[0]], ",") != "bind" {
+		t.Fatalf("the writable sibling must be bound from the recovered mount: %s %v", dead.mounts[targets[0]], dead.opts[targets[0]])
+	}
+	if !strings.HasPrefix(dead.mounts[targets[1]], d.roDir) {
+		t.Fatalf("the read-only sibling must be bound from the private read-only mount: %s", dead.mounts[targets[1]])
+	}
+	if ev := strings.Join(fuse.events, "\n"); strings.Contains(ev, "RemountRefused") || strings.Count(ev, "Remounted") != 2 {
+		t.Fatalf("two Remounted, no refusal: %v", fuse.events)
+	}
+}
+
+// A read-only slave below a writable group: the slave alone can be remounted
+// read-only (nothing propagates up), the writable master is refused.
+func TestRepairRemountsAReadOnlySlaveButNotItsWritableMaster(t *testing.T) {
 	ctx := context.Background()
 	d, fuse, dead, targets := healthSetup(t, true, false, true)
 	writeMountinfo(t, d, map[string]string{targets[0]: "5", targets[1]: "9 master:5"})
@@ -801,10 +835,19 @@ func TestRepairRefusesWhenTheWritableGroupReachesAReadOnlySlave(t *testing.T) {
 	dead.group[targets[1]] = "2"
 	calls := len(dead.calls)
 	d.repairOnce(ctx)
-	if len(dead.calls) != calls {
-		t.Fatalf("nothing may be mounted: %v", dead.calls[calls:])
+	if !dead.dead[targets[0]] {
+		t.Fatal("the writable master must stay down")
 	}
-	if ev := strings.Join(fuse.events, "\n"); strings.Count(ev, "RemountRefused") != 2 || strings.Contains(ev, "Remounted") {
-		t.Fatalf("both targets must be refused: %v", fuse.events)
+	if dead.dead[targets[1]] || !strings.HasPrefix(dead.mounts[targets[1]], d.roDir) {
+		t.Fatalf("the read-only slave must be remounted read-only: %v", dead.mounts[targets[1]])
+	}
+	for _, c := range dead.calls[calls:] {
+		if strings.HasSuffix(c, " -> "+targets[0]+" bind") {
+			t.Fatalf("no writable bind at the master: %v", dead.calls)
+		}
+	}
+	ev := strings.Join(fuse.events, "\n")
+	if strings.Count(ev, "RemountRefused") != 1 || strings.Count(ev, "Remounted") != 1 {
+		t.Fatalf("one refusal (writable), one Remounted (read-only): %v", fuse.events)
 	}
 }
