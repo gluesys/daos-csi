@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -322,8 +323,9 @@ func (d *Driver) repairVolume(ctx context.Context, id string) {
 		g.dead = append(g.dead, t)
 	}
 	type plan struct {
-		dead []string
-		ro   bool
+		dead  []string
+		ro    bool
+		reach int
 	}
 	var ok []plan
 	for _, g := range todo {
@@ -337,7 +339,7 @@ func (d *Driver) repairVolume(ctx context.Context, id string) {
 			}
 		}
 		if !mixed {
-			ok = append(ok, plan{g.dead, ro})
+			ok = append(ok, plan{g.dead, ro, len(reach)})
 			continue
 		}
 		for _, t := range g.dead {
@@ -347,6 +349,9 @@ func (d *Driver) repairVolume(ctx context.Context, id string) {
 	if len(ok) == 0 {
 		return
 	}
+	// a master reaches more than any slave below it: masters first, so one
+	// bind there brings its slaves back and they need none of their own
+	sort.SliceStable(ok, func(i, j int) bool { return ok[i].reach > ok[j].reach })
 	// the staged mount first: in pod mode the mount pod restarts dfuse by itself
 	// and Recover waits for it; in process mode Start runs a new one
 	if !d.cfg.Fuse.Running(s.Mount) {
@@ -366,7 +371,10 @@ func (d *Driver) repairVolume(ctx context.Context, id string) {
 		for _, t := range p.dead {
 			if _, err := d.stat(t); err != nil {
 				still = append(still, t)
+				continue
 			}
+			d.setReported(t, false)
+			d.event(ctx, s.Mount, "Remounted", fmt.Sprintf("volume %s: dfuse is back and bound again into %s; containers see it with mountPropagation HostToContainer, files held open before stay lost", id, t), false)
 		}
 		d.remountGroup(ctx, id, s.Mount, still, p.ro)
 	}

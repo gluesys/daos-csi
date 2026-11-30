@@ -851,3 +851,29 @@ func TestRepairRemountsAReadOnlySlaveButNotItsWritableMaster(t *testing.T) {
 		t.Fatalf("one refusal (writable), one Remounted (read-only): %v", fuse.events)
 	}
 }
+
+// A writable master and a writable slave below it, both dead: one bind at the
+// master brings the slave back too, whatever order the targets come in.
+func TestRepairBindsAMasterBeforeItsSlave(t *testing.T) {
+	for i := 0; i < 20; i++ { // map order varies between runs
+		ctx := context.Background()
+		d, fuse, dead, targets := healthSetup(t, true)
+		mnt := d.stagePath("pvc-1")
+		writeMountinfo(t, d, map[string]string{targets[0]: "5", targets[1]: "9 master:5"})
+		killDfuse(d, fuse, dead, targets)
+		// the stub's peer group: a mount at either target reaches both, which
+		// is what the master does; the test fails if the slave is bound itself
+		calls := len(dead.calls)
+		d.repairOnce(ctx)
+		if dead.dead[targets[0]] || dead.dead[targets[1]] {
+			t.Fatalf("both must be repaired: %v", dead.dead)
+		}
+		got := dead.calls[calls:]
+		if len(got) != 1 || got[0] != mnt+" -> "+targets[0]+" bind" {
+			t.Fatalf("one bind, at the master: %v", got)
+		}
+		if n := strings.Count(strings.Join(fuse.events, "\n"), "Remounted"); n != 2 {
+			t.Fatalf("two Remounted: %v", fuse.events)
+		}
+	}
+}
