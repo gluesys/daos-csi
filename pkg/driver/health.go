@@ -391,11 +391,14 @@ func (d *Driver) remountGroup(ctx context.Context, id, mnt string, dead []string
 	}
 }
 
-// peerGroups names the peer group of the topmost mount at each target, from
-// the "shared:N" field of mountinfo(5): a mount made on a target reaches
-// exactly that group. When mountinfo cannot be read, a target is not in it or
-// has no shared field (this namespace may not see its propagation), every
-// target gets the same name: nothing is known, so anything may reach anything.
+// peerGroups names the propagation group of the topmost mount at each target,
+// from mountinfo(5). A mount made on a target reaches its peer group
+// ("shared:N") and every group that is a slave of it ("master:N"), slaves of
+// those included; so peer groups joined by a master/slave link, anywhere in
+// mountinfo, count as one group. When mountinfo cannot be read, a target is
+// not in it or has neither field (this namespace may not see its
+// propagation), every target gets the same name: nothing is known, so
+// anything may reach anything.
 func (d *Driver) peerGroups(targets map[string]bool) map[string]string {
 	all := func() map[string]string {
 		out := map[string]string{}
@@ -409,6 +412,17 @@ func (d *Driver) peerGroups(targets map[string]bool) map[string]string {
 		return all()
 	}
 	defer f.Close()
+	parent := map[string]string{}
+	var find func(string) string
+	find = func(x string) string {
+		if p, ok := parent[x]; ok && p != x {
+			r := find(p)
+			parent[x] = r
+			return r
+		}
+		parent[x] = x
+		return x
+	}
 	top := map[string]string{}
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
@@ -416,30 +430,41 @@ func (d *Driver) peerGroups(targets map[string]bool) map[string]string {
 		if len(fields) < 7 {
 			continue
 		}
+		var ids []string
+		for _, o := range fields[6:] {
+			if o == "-" {
+				break
+			}
+			if n, ok := strings.CutPrefix(o, "shared:"); ok {
+				ids = append(ids, n)
+			} else if n, ok := strings.CutPrefix(o, "master:"); ok {
+				ids = append(ids, n)
+			}
+		}
+		for _, id := range ids[min(1, len(ids)):] {
+			parent[find(id)] = find(ids[0])
+		}
 		mp := strings.ReplaceAll(fields[4], `\040`, " ")
 		if _, ok := targets[mp]; !ok {
 			continue
 		}
 		g := ""
-		for _, o := range fields[6:] {
-			if o == "-" {
-				break
-			}
-			if strings.HasPrefix(o, "shared:") {
-				g = o
-			}
+		if len(ids) > 0 {
+			g = ids[0]
 		}
 		top[mp] = g // later lines are mounted on top of earlier ones
 	}
 	if sc.Err() != nil || len(top) != len(targets) {
 		return all()
 	}
-	for _, g := range top {
+	out := map[string]string{}
+	for t, g := range top {
 		if g == "" {
 			return all()
 		}
+		out[t] = "group:" + find(g)
 	}
-	return top
+	return out
 }
 
 // bindOver binds src on top of the dead mount at dst instead of replacing it.

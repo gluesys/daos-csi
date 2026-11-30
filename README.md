@@ -112,8 +112,8 @@ NodeStageVolume 1.06s(dfuse over ofi+verbs) → Publish → 쓰기·읽기 → U
   - pod 모드는 마운트 파드가 dfuse 를 그 자리에서 다시 띄운다. process 모드는 플러그인이 dfuse 를 다시 띄운다.
   - 한 노드에서 같은 볼륨을 **읽기 전용 파드와 쓰기 파드가 같은 마운트로** 쓰면 다시 bind 하지 않고 `RemountRefused` 를 남긴다.
     한 마운트의 bind 들은 서로 전파되므로(같은 peer group), 한 번의 마운트로는 두 쪽에 맞출 수 없다.
-    서로 다른 peer group 이면 그룹마다 따로 다시 bind 한다. 그룹은 `/proc/self/mountinfo` 의 `shared:N` 으로 가리고, 알 수 없으면 볼륨 전체를 한 그룹으로 본다.
-  - 마운트 파드가 사라졌으면(drain, 수동 삭제) 다시 만들지 않는다. 새 stage 가 만든다.
+    서로 다른 peer group 이면 그룹마다 따로 다시 bind 한다. 그룹은 `/proc/self/mountinfo` 의 `shared:N` 으로 가리되 `master:N` 으로 이어진 그룹(하류 전파)은 하나로 묶고, 알 수 없으면 볼륨 전체를 한 그룹으로 본다.
+  - 마운트 파드가 사라졌으면(drain, 수동 삭제) 주기 복구도, 플러그인 재시작 때의 복구도 다시 만들지 않는다. 새 stage 가 만든다.
   - 기본값은 꺼짐이다. 정적 PV 는 `volumeAttributes.remountOnRecover: "true"` 로 켠다.
 - dfuse 가 비정상 종료(`kill -9`, 종료 유예 초과)하면 컨테이너 핸들이 열린 채 남는다. 그 볼륨을 지우면 operator 가
   `DER_BUSY` 로 계속 재시도한다. 쓰는 파드가 없는지 확인한 뒤 `dmg pool evict <pool>` 로 그 풀의 핸들을 모두 닫으면 파기가 진행된다.

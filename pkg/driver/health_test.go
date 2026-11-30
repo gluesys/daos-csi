@@ -753,20 +753,27 @@ func TestPeerGroupsFromMountinfo(t *testing.T) {
 	d := &Driver{}
 	dir := t.TempDir()
 	a, b, c := filepath.Join(dir, "a"), filepath.Join(dir, "b b"), filepath.Join(dir, "c")
+	e, f := filepath.Join(dir, "e"), filepath.Join(dir, "f")
 	mi := filepath.Join(dir, "mountinfo")
 	lines := []string{
 		"10 1 0:61 / " + a + " rw shared:5 - fuse.daos dfuse rw",
 		"11 1 0:61 / " + strings.ReplaceAll(b, " ", `\040`) + " rw shared:5 - fuse.daos dfuse rw",
-		"12 1 0:61 / " + c + " rw shared:5 - fuse.daos dfuse rw",
-		"13 12 0:62 / " + c + " rw shared:9 master:5 - fuse.daos dfuse rw", // stacked on top
+		"12 1 0:61 / " + c + " rw shared:20 - fuse.daos dfuse rw",
+		"13 12 0:62 / " + c + " rw shared:9 master:5 - fuse.daos dfuse rw", // stacked on top, a slave of 5
+		"14 1 0:63 / /elsewhere rw shared:30 master:9 - xfs /dev/x rw",     // not a target: 30 is a slave of 9
+		"15 1 0:63 / " + e + " rw master:30 - fuse.daos dfuse rw",          // a slave of 30, so of 5 too
+		"16 1 0:64 / " + f + " rw shared:40 - fuse.daos dfuse rw",          // unrelated
 	}
 	if err := os.WriteFile(mi, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	d.mountinfo = mi
-	got := d.peerGroups(map[string]bool{a: false, b: true, c: false})
-	if got[a] != "shared:5" || got[b] != "shared:5" || got[c] != "shared:9" {
-		t.Fatalf("groups by the topmost mount: %v", got)
+	got := d.peerGroups(map[string]bool{a: false, b: true, c: false, e: true, f: false})
+	if got[a] == "" || got[b] != got[a] || got[c] != got[a] || got[e] != got[a] {
+		t.Fatalf("peer groups joined by master/slave links, through any mount, are one group: %v", got)
+	}
+	if got[f] == "" || got[f] == got[a] {
+		t.Fatalf("an unrelated peer group stays apart: %v", got)
 	}
 	got = d.peerGroups(map[string]bool{a: false, filepath.Join(dir, "missing"): true})
 	if got[a] != "volume" || len(got) != 2 {
@@ -781,5 +788,23 @@ func TestPeerGroupsFromMountinfo(t *testing.T) {
 	d.mountinfo = filepath.Join(dir, "none")
 	if got := d.peerGroups(map[string]bool{a: false}); got[a] != "volume" {
 		t.Fatalf("unreadable mountinfo puts all in one group: %v", got)
+	}
+}
+
+// A slave group of the writable target's peer group receives what is mounted
+// on it: a read-only target there must stop the writable remount.
+func TestRepairRefusesWhenTheWritableGroupReachesAReadOnlySlave(t *testing.T) {
+	ctx := context.Background()
+	d, fuse, dead, targets := healthSetup(t, true, false, true)
+	writeMountinfo(t, d, map[string]string{targets[0]: "5", targets[1]: "9 master:5"})
+	killDfuse(d, fuse, dead, targets)
+	dead.group[targets[1]] = "2"
+	calls := len(dead.calls)
+	d.repairOnce(ctx)
+	if len(dead.calls) != calls {
+		t.Fatalf("nothing may be mounted: %v", dead.calls[calls:])
+	}
+	if ev := strings.Join(fuse.events, "\n"); strings.Count(ev, "RemountRefused") != 2 || strings.Contains(ev, "Remounted") {
+		t.Fatalf("both targets must be refused: %v", fuse.events)
 	}
 }

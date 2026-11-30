@@ -411,8 +411,16 @@ func readOnlyCapability(c *csi.VolumeCapability) bool {
 
 // recoverOne brings one recorded mount back. The staging path is not rebound (see
 // NodeStageVolume); dead binds an older version left there are cleared before this runs.
+//
+// In pod mode a mount pod that is gone stays gone: a drain or an operator
+// removed it, and making it again would bring the mount back onto the node
+// being emptied. The next NodeStage makes one when a pod needs the volume.
 func (d *Driver) recoverOne(ctx context.Context, s *volumeState) error {
-	if err := d.cfg.Fuse.Start(ctx, s.source(), s.Mount); err != nil {
+	start := d.cfg.Fuse.Start
+	if r, ok := d.cfg.Fuse.(mountRecoverer); ok {
+		start = r.Recover
+	}
+	if err := start(ctx, s.source(), s.Mount); err != nil {
 		return err
 	}
 	klog.InfoS("recovered dfuse mount", "volume", s.VolumeID, "pool", s.Pool, "container", s.Container)
