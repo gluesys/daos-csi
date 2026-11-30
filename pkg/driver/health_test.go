@@ -56,7 +56,8 @@ func (f *eventFuse) VolumeEvent(_ context.Context, mountpoint, reason, _ string,
 
 // healthSetup stages pvc-1 (remountOnRecover as given) and publishes it to two
 // targets, one of them read-only. The stat of the driver goes through dead.
-func healthSetup(t *testing.T, remount bool) (*Driver, *eventFuse, *deadMounts, []string) {
+// ro gives each of the two targets its read-only flag (default: both writable).
+func healthSetup(t *testing.T, remount bool, ro ...bool) (*Driver, *eventFuse, *deadMounts, []string) {
 	t.Helper()
 	ctx := context.Background()
 	fuse := &eventFuse{fakeFuse: newFakeFuse()}
@@ -78,7 +79,7 @@ func healthSetup(t *testing.T, remount bool) (*Driver, *eventFuse, *deadMounts, 
 	targets := []string{filepath.Join(t.TempDir(), "rw"), filepath.Join(t.TempDir(), "ro")}
 	for i, tp := range targets {
 		if _, err := d.NodePublishVolume(ctx, &csi.NodePublishVolumeRequest{VolumeId: "pvc-1", StagingTargetPath: staging, TargetPath: tp,
-			VolumeCapability: rwx(), Readonly: i == 1}); err != nil {
+			VolumeCapability: rwx(), Readonly: i < len(ro) && ro[i]}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -89,14 +90,18 @@ func healthSetup(t *testing.T, remount bool) (*Driver, *eventFuse, *deadMounts, 
 // is gone and every bind of it answers ENOTCONN.
 func killDfuse(d *Driver, fuse *eventFuse, dead *deadMounts, targets []string) {
 	_ = fuse.Stop(context.Background(), d.stagePath("pvc-1"))
+	if dead.group == nil {
+		dead.group = map[string]bool{}
+	}
 	for _, tp := range targets {
 		dead.dead[tp] = true
+		dead.group[tp] = true // binds of one mount: one peer group
 	}
 }
 
 func TestPublishedTargetsAreRecorded(t *testing.T) {
 	ctx := context.Background()
-	d, _, _, targets := healthSetup(t, true)
+	d, _, _, targets := healthSetup(t, true, false, true)
 	s, err := d.loadState("pvc-1")
 	if err != nil {
 		t.Fatal(err)
@@ -135,20 +140,14 @@ func TestRepairBindsTheRecoveredMountAgain(t *testing.T) {
 			t.Fatalf("%s must be bound to the recovered mount: dead=%v mounts=%v", tp, dead.dead, dead.mounts)
 		}
 	}
-	// a read-only target gets a mount that is read-only before it reaches the
-	// target: bind,ro at a private path, then a plain bind of that onto the target
-	src := dead.mounts[targets[1]]
-	if !strings.HasPrefix(src, d.roDir) || strings.Join(dead.opts[targets[1]], ",") != "bind" {
-		t.Fatalf("read-only target must be bound from the private read-only mount: %s %v", src, dead.opts[targets[1]])
+	// one mount for the volume: propagation brings it onto the other target
+	if n := strings.Count(strings.Join(dead.calls, "\n"), mnt+" -> "); n != 3 { // 2 publishes + 1 remount
+		t.Fatalf("the recovered mount must be bound once per volume: %v", dead.calls)
 	}
-	if !strings.Contains(strings.Join(dead.calls, "\n"), mnt+" -> "+src+" bind,ro") {
-		t.Fatalf("the private mount must be a read-only bind of the recovered mount: %v", dead.calls)
-	}
-	if _, ok := dead.mounts[src]; ok {
-		t.Fatal("the private read-only mount must be unmounted afterwards")
-	}
-	if dead.mounts[targets[0]] != mnt || strings.Join(dead.opts[targets[0]], ",") != "bind" {
-		t.Fatalf("a writable target must stay writable: %v", dead.opts[targets[0]])
+	for _, tp := range targets {
+		if dead.mounts[tp] != mnt || strings.Join(dead.opts[tp], ",") != "bind" {
+			t.Fatalf("a writable target must get a writable bind of the recovered mount: %s %v", dead.mounts[tp], dead.opts[tp])
+		}
 	}
 	if n := strings.Count(strings.Join(fuse.events, "\n"), "Remounted"); n != 2 {
 		t.Fatalf("one Remounted event per target: %v", fuse.events)
@@ -238,8 +237,8 @@ func TestRepairForgetsTargetsThatAreGone(t *testing.T) {
 	if s, _ := d.loadState("pvc-1"); len(s.Targets) != 1 {
 		t.Fatalf("a target that is gone must be forgotten: %+v", s.Targets)
 	}
-	if dead.dead[targets[1]] || !strings.HasPrefix(dead.mounts[targets[1]], d.roDir) {
-		t.Fatalf("the other (read-only) target must still be repaired: %v", dead.mounts)
+	if dead.dead[targets[1]] || dead.mounts[targets[1]] != d.stagePath("pvc-1") {
+		t.Fatalf("the other target must still be repaired: %v", dead.mounts)
 	}
 }
 
@@ -635,5 +634,48 @@ func TestDrainScriptReadsEscapedPaths(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the hook must return once the bind is gone")
+	}
+}
+
+func TestRepairOfReadOnlyTargetsStaysReadOnly(t *testing.T) {
+	ctx := context.Background()
+	d, fuse, dead, targets := healthSetup(t, true, true, true)
+	mnt := d.stagePath("pvc-1")
+	killDfuse(d, fuse, dead, targets)
+	d.repairOnce(ctx)
+	// bind,ro at a private path, then a plain bind of that read-only mount onto
+	// the target: "bind,ro" on the target would propagate a writable bind
+	src := dead.mounts[targets[0]]
+	if !strings.HasPrefix(src, d.roDir) || strings.Join(dead.opts[targets[0]], ",") != "bind" {
+		t.Fatalf("read-only targets must be bound from the private read-only mount: %s %v", src, dead.opts[targets[0]])
+	}
+	if !strings.Contains(strings.Join(dead.calls, "\n"), mnt+" -> "+src+" bind,ro") {
+		t.Fatalf("the private mount must be a read-only bind of the recovered mount: %v", dead.calls)
+	}
+	if _, ok := dead.mounts[src]; ok {
+		t.Fatal("the private read-only mount must be unmounted afterwards")
+	}
+	for _, tp := range targets {
+		if dead.dead[tp] || dead.mounts[tp] != src {
+			t.Fatalf("%s must be repaired through the one read-only mount: %v", tp, dead.mounts)
+		}
+	}
+}
+
+// Read-only and writable pods on one dead mount share a peer group: whatever is
+// mounted on one target reaches all of them, so no remount is right.
+func TestRepairRefusesMixedReadOnlyAndWritableTargets(t *testing.T) {
+	ctx := context.Background()
+	d, fuse, dead, targets := healthSetup(t, true, false, true)
+	killDfuse(d, fuse, dead, targets)
+	calls := len(dead.calls)
+	starts := fuse.starts
+	d.repairOnce(ctx)
+	d.repairOnce(ctx)
+	if len(dead.calls) != calls || fuse.starts != starts {
+		t.Fatalf("nothing may be mounted or started: %v", dead.calls[calls:])
+	}
+	if n := strings.Count(strings.Join(fuse.events, "\n"), "RemountRefused"); n != 2 {
+		t.Fatalf("one RemountRefused per target, once: %v", fuse.events)
 	}
 }

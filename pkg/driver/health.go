@@ -297,6 +297,20 @@ func (d *Driver) repairVolume(ctx context.Context, id string) {
 		}
 		return
 	}
+	// The dead targets are binds of one mount and so one peer group: a mount
+	// made on top of any of them propagates onto all of them and into their
+	// containers. One mount per volume, then, and one read-only flag for all:
+	// when read-only and writable pods share the dead mount, no single remount
+	// is right for both, and a writable layer would reach the read-only pods.
+	ro := s.Targets[dead[0]]
+	for _, t := range dead[1:] {
+		if s.Targets[t] != ro {
+			for _, t := range dead {
+				d.report(ctx, t, s.Mount, "RemountRefused", fmt.Sprintf("volume %s: dfuse ended under %s. Read-only and writable pods share this volume on the node, and one remount reaches them all: recreate the pods", id, t))
+			}
+			return
+		}
+	}
 	// the staged mount first: in pod mode the mount pod restarts dfuse by itself
 	// and Recover waits for it; in process mode Start runs a new one
 	if !d.cfg.Fuse.Running(s.Mount) {
@@ -310,13 +324,33 @@ func (d *Driver) repairVolume(ctx context.Context, id string) {
 		}
 		d.setReported(s.Mount, false)
 	}
-	for _, t := range dead {
-		if err := d.bindOver(s.Mount, t, s.Targets[t]); err != nil {
-			d.report(ctx, t, s.Mount, "RemountFailed", fmt.Sprintf("volume %s: cannot bind the recovered mount into %s: %v", id, t, err))
-			continue
+	// mount on one dead target; propagation brings it to the others. A target
+	// still dead after that is in another peer group and gets its own mount.
+	for len(dead) > 0 {
+		t := dead[0]
+		if err := d.bindOver(s.Mount, t, ro); err != nil {
+			for _, t := range dead {
+				d.report(ctx, t, s.Mount, "RemountFailed", fmt.Sprintf("volume %s: cannot bind the recovered mount into %s: %v", id, t, err))
+			}
+			return
 		}
-		d.setReported(t, false)
-		d.event(ctx, s.Mount, "Remounted", fmt.Sprintf("volume %s: dfuse is back and bound again into %s; containers see it with mountPropagation HostToContainer, files held open before stay lost", id, t), false)
+		var still []string
+		for _, t := range dead {
+			if _, err := d.stat(t); err != nil {
+				still = append(still, t)
+				continue
+			}
+			d.setReported(t, false)
+			d.event(ctx, s.Mount, "Remounted", fmt.Sprintf("volume %s: dfuse is back and bound again into %s; containers see it with mountPropagation HostToContainer, files held open before stay lost", id, t), false)
+		}
+		if len(still) == len(dead) {
+			// the mount did not take where it was made: do not stack more
+			for _, t := range still {
+				d.report(ctx, t, s.Mount, "RemountFailed", fmt.Sprintf("volume %s: bound the recovered mount into %s but it still does not answer", id, t))
+			}
+			return
+		}
+		dead = still
 	}
 }
 

@@ -416,7 +416,8 @@ type deadMounts struct {
 	*fakeMounts
 	dead      map[string]bool
 	unmounted map[string]bool
-	buried    map[string]int // dead mounts under a live one
+	buried    map[string]int  // dead mounts under a live one
+	group     map[string]bool // dead mounts in one peer group (binds of one mount)
 }
 
 func (m *deadMounts) IsLikelyNotMountPoint(p string) (bool, error) {
@@ -429,14 +430,32 @@ func (m *deadMounts) IsLikelyNotMountPoint(p string) (bool, error) {
 // Mount on a dead path stacks a live mount on it (bindOver); the dead one is
 // buried underneath and comes back when the live one is unmounted.
 func (m *deadMounts) Mount(source, target, fstype string, options []string) error {
-	if m.dead[target] {
-		delete(m.dead, target)
-		if m.buried == nil {
-			m.buried = map[string]int{}
-		}
-		m.buried[target]++
+	if !m.dead[target] {
+		return m.fakeMounts.Mount(source, target, fstype, options)
 	}
-	return m.fakeMounts.Mount(source, target, fstype, options)
+	if m.buried == nil {
+		m.buried = map[string]int{}
+	}
+	// a mount on top of one member of a peer group propagates onto every member
+	onto := []string{target}
+	if m.group[target] {
+		for p := range m.group {
+			if p != target && m.dead[p] {
+				onto = append(onto, p)
+			}
+		}
+	}
+	for _, p := range onto {
+		delete(m.dead, p)
+		m.buried[p]++
+		m.fakeMounts.mu.Lock()
+		m.fakeMounts.mounts[p], m.fakeMounts.opts[p] = source, options
+		m.fakeMounts.mu.Unlock()
+	}
+	m.fakeMounts.mu.Lock()
+	m.fakeMounts.calls = append(m.fakeMounts.calls, source+" -> "+target+" "+strings.Join(options, ","))
+	m.fakeMounts.mu.Unlock()
+	return nil
 }
 
 func (m *deadMounts) Unmount(p string) error {
