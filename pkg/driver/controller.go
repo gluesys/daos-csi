@@ -172,6 +172,10 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
+	remount, err := boolParam(p, ParamRemountOnRecover)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
 	for k, v := range p {
 		if strings.HasPrefix(k, "property.") {
 			if spec.Properties == nil {
@@ -246,12 +250,26 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 	if restoreFrom == "" {
 		owner.context(vc)
 	}
+	if remount {
+		vc[ctxRemount] = "true"
+	}
 	return &csi.CreateVolumeResponse{Volume: &csi.Volume{
 		VolumeId:      id,
 		CapacityBytes: req.GetCapacityRange().GetRequiredBytes(),
 		ContentSource: req.GetVolumeContentSource(),
 		VolumeContext: vc,
 	}}, nil
+}
+
+// boolParam reads an optional "true"/"false" StorageClass parameter.
+func boolParam(p map[string]string, key string) (bool, error) {
+	switch p[key] {
+	case "", "false":
+		return false, nil
+	case "true":
+		return true, nil
+	}
+	return false, fmt.Errorf("%s must be true or false: %q", key, p[key])
 }
 
 // containerLabel keeps DAOS's 127-byte label limit: long PV names are shortened

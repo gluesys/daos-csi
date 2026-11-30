@@ -42,7 +42,8 @@ NodeStageVolume 1.06s(dfuse over ofi+verbs) → Publish → 쓰기·읽기 → U
 ## 용량 관측 (#5)
 - **`NodeGetVolumeStats`**(GET_VOLUME_STATS): dfuse 마운트에 `statfs` 를 해서 바이트와 아이노드를 보고한다. kubelet 이 이 값을
   `kubelet_volume_stats_*` 메트릭으로 내보내므로 PVC 사용량이 대시보드에 나온다. DAOS 는 컨테이너 쿼터가 없어 **풀 수치가 곧 앱이 쓸 수 있는 값**이다.
-  dfuse 가 죽은 마운트는 여기서 ENOTCONN 으로 드러나며 오류로 보고한다(VOLUME_CONDITION 은 CSI 릴리스 스펙에 없는 알파라 쓰지 않는다).
+  dfuse 가 죽은 마운트는 여기서 ENOTCONN 으로 드러나며 오류로 보고한다(CSI 1.13 이 VolumeCondition 필드를 없앴다).
+  같은 상태를 `NodeGetVolumeHealth`(GET_VOLUME_HEALTH, CSI 1.13 알파)가 `INACCESSIBLE`·`MountLost` 로 보고한다. 아래 "dfuse 가 죽었을 때" 참고.
 - **`GetCapacity`**(GET_CAPACITY): StorageClass 의 `pool` 파라미터로 `DaosPool.status.freeBytes` 를 보고한다.
   external-provisioner 를 `--enable-capacity` 로 돌리면 CSIStorageCapacity 객체가 만들어져 스케줄러가 참고한다. 풀 이름이 없거나
   아직 uuid 가 없으면 0 을 보고한다(추측하지 않는다).
@@ -99,6 +100,28 @@ NodeStageVolume 1.06s(dfuse over ofi+verbs) → Publish → 쓰기·읽기 → U
   어느 노드에서든 같은 숫자 UID·GID 로 돌아야** 한다(파드 `runAsUser`·`runAsGroup`, 보조 그룹은 `supplementalGroups`·`fsGroup`).
   계정 이름과 UID 의 대응은 클러스터 계정 체계의 몫이다. 사용자 파드가 dfuse 를 거치지 않고 DAOS 에 직접 붙는 경우(libdfs·인터셉션)는
   daos_agent 가 UID 를 ACL 이름으로 풀어야 하므로 agent `credential_config.client_user_map` 이 필요하다(daos-operator#40).
+
+## dfuse 가 죽었을 때 (ADR-csi-002 4절)
+- 노드 플러그인이 10초마다 게시된 target 경로를 본다. target 이 ENOTCONN 이면 dfuse 가 죽은 것이다.
+  - 마운트 파드에 Event 를 남긴다(`kubectl get events -n <csi 네임스페이스>`). 사유는 `MountLost`·`Remounted`·`RemountFailed` 다.
+    같은 문제에는 한 번만 남긴다. process 모드에는 마운트 파드가 없어 플러그인 로그에만 남는다.
+  - 앱 파드를 지우지 않는다. 작업을 죽일지는 사용자나 상위 스케줄러가 정한다.
+- **StorageClass `remountOnRecover: "true"`** 면 dfuse 가 다시 뜬 뒤 그 볼륨의 target 경로마다 새 마운트를 다시 bind 한다.
+  - 앱 컨테이너의 volumeMount 에 **`mountPropagation: HostToContainer`** 가 있어야 컨테이너 안의 경로가 돌아온다. 없으면 파드를 다시 만들어야 한다.
+  - **죽기 전에 열려 있던 파일(fd)은 돌아오지 않는다.** 새로 연 파일부터 정상이다.
+  - pod 모드는 마운트 파드가 dfuse 를 그 자리에서 다시 띄운다. process 모드는 플러그인이 dfuse 를 다시 띄운다.
+  - 기본값은 꺼짐이다. 정적 PV 는 `volumeAttributes.remountOnRecover: "true"` 로 켠다.
+
+## 노드 drain 과 마운트 파드 (ADR-csi-002 5절)
+- 마운트 파드에는 preStop 훅이 있다. 이 노드의 파드가 그 마운트를 bind 하고 있는 동안 기다린 뒤 종료한다.
+  `kubectl drain` 이 앱 파드와 마운트 파드를 함께 퇴출해도, 종료 중인 앱의 I/O 가 마운트를 잃지 않는다.
+  - 확인 방법: 마운트 파드가 kubelet 디렉터리(`--kubelet-dir`)를 읽기 전용·HostToContainer 로 보고, mountinfo 에서 같은 장치 번호의
+    `<kubelet>/pods/` 아래 마운트를 찾는다.
+  - 상한은 `--mount-drain-wait`(기본 5분)다. 파드의 종료 유예는 그 값에 30초를 더한다. 상한을 넘기면 기다리지 않고 종료한다
+    (DaemonSet 앱처럼 drain 이 퇴출하지 않는 파드가 볼륨을 쓰는 경우).
+  - 정상 unstage 에서는 bind 가 이미 없으므로 바로 끝난다.
+- 이 버전 이전에 만든 마운트 파드에는 훅이 없다. 그 볼륨이 unstage 된 뒤 새로 stage 될 때 훅이 있는 파드로 바뀐다.
+  그 전까지는 ADR-csi-002 5절의 3단계 drain 절차를 쓴다.
 
 ## 알려진 제한 (Phase 2)
 - 노드 플러그인 재시작·업그레이드 중 그 노드의 DAOS PV I/O 가 끊긴다(FUSE). 상태 파일로 드라이버 쪽 dfuse 마운트는 다시 띄우지만,

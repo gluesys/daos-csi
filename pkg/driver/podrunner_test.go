@@ -52,7 +52,8 @@ func newTestPodRunner(mounts *fakeMounts, args ...string) (*PodRunner, *fake.Cli
 // restarted is the runner a new plugin process builds: same settings, no memory.
 func restarted(r *PodRunner) *PodRunner {
 	return &PodRunner{Client: r.Client, Namespace: r.Namespace, NodeName: r.NodeName, Image: r.Image, StagingDir: r.StagingDir,
-		AgentDir: r.AgentDir, Args: r.Args, Memory: r.Memory, PriorityClassName: r.PriorityClassName, Mounter: r.Mounter, Timeout: r.Timeout, stat: r.stat}
+		AgentDir: r.AgentDir, Args: r.Args, Memory: r.Memory, PriorityClassName: r.PriorityClassName, Mounter: r.Mounter, Timeout: r.Timeout, stat: r.stat,
+		KubeletDir: r.KubeletDir, DrainWait: r.DrainWait}
 }
 
 func countActions(cs *fake.Clientset, verb string) int {

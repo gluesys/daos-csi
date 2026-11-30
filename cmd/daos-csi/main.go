@@ -57,6 +57,7 @@ func main() {
 		mountMem   = flag.String("mount-memory", "", "mount pod memory request and limit (default 256Mi + 40Mi per extra --eq-count)")
 		mountPrio  = flag.String("mount-priority-class", "system-node-critical", "mount pod priority class")
 		pullSecret = flag.String("mount-pull-secrets", "", "image pull secrets for mount pods, comma separated")
+		drainWait  = flag.Duration("mount-drain-wait", 5*time.Minute, "how long a mount pod being deleted waits for pods still using its mount (preStop)")
 	)
 	flag.Parse()
 	cfg := driver.Config{Name: *name, NodeID: *nodeID, Mode: driver.Mode(*mode), Endpoint: *endpoint, Namespace: *namespace, StagingDir: *stagingDir, KubeletDir: *kubeletDir}
@@ -107,7 +108,8 @@ func main() {
 				klog.Fatalf("--mount-memory: %v", err)
 			}
 			cfg.Fuse = &driver.PodRunner{Client: cs, Namespace: *mountNS, NodeName: *nodeID, Image: *mountImage, StagingDir: *stagingDir,
-				AgentDir: *agentDir, Args: extra, Memory: *mountMem, PriorityClassName: *mountPrio, PullSecrets: secrets, Mounter: m}
+				AgentDir: *agentDir, Args: extra, Memory: *mountMem, PriorityClassName: *mountPrio, PullSecrets: secrets, Mounter: m,
+				KubeletDir: *kubeletDir, DrainWait: *drainWait}
 		default:
 			klog.Fatalf("--mount-mode must be process or pod, not %q", *mountMode)
 		}

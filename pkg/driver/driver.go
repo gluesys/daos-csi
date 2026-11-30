@@ -29,6 +29,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -96,6 +97,14 @@ type Driver struct {
 	// retried in the background this many times, this far apart.
 	recoveryRetries  int
 	recoveryInterval time.Duration
+	// per-volume locks: stage, publish, unpublish, unstage and repair of one
+	// volume do not interleave (health.go)
+	volMu    sync.Mutex
+	volLocks map[string]*sync.Mutex
+	// repairInterval is how often published targets are checked (health.go)
+	repairInterval time.Duration
+	healthMu       sync.Mutex
+	reported       map[string]bool
 }
 
 // New validates the config and returns a Driver.
@@ -158,6 +167,7 @@ func (d *Driver) Run(ctx context.Context) error {
 			klog.ErrorS(err, "mount recovery")
 		}
 		csi.RegisterNodeServer(d.srv, d)
+		go d.repairLoop(ctx)
 	}
 	go func() {
 		<-ctx.Done()

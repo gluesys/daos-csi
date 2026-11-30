@@ -55,6 +55,12 @@ type volumeState struct {
 	// 2026-10-03 bound Mount there; after a restart such a bind is a dead FUSE mount
 	// that kubelet trips over (MountDevice cannot mkdir it), so recovery still clears it.
 	StagingTarget string `json:"stagingTarget,omitempty"`
+	// Remount is StorageClass remountOnRecover: when this volume's dfuse comes back
+	// after dying, bind it again into every target (ADR-csi-002 §4).
+	Remount bool `json:"remountOnRecover,omitempty"`
+	// Targets are the pod target paths this volume is published to, each with
+	// whether it is bound read-only: what a remount has to bind again.
+	Targets map[string]bool `json:"targets,omitempty"`
 }
 
 // pathID keeps a volume id one path element: ids of volumes outside the
@@ -162,11 +168,12 @@ func (d *Driver) NodeGetInfo(context.Context, *csi.NodeGetInfoRequest) (*csi.Nod
 }
 
 func (d *Driver) NodeGetCapabilities(context.Context, *csi.NodeGetCapabilitiesRequest) (*csi.NodeGetCapabilitiesResponse, error) {
-	// VOLUME_CONDITION is alpha and not in the released CSI spec package, so a
-	// broken mount is reported as an error from NodeGetVolumeStats instead.
 	rpc := []csi.NodeServiceCapability_RPC_Type{
 		csi.NodeServiceCapability_RPC_STAGE_UNSTAGE_VOLUME,
 		csi.NodeServiceCapability_RPC_GET_VOLUME_STATS,
+		// a dead dfuse is reported as an inaccessible volume (ADR-csi-002 §4). CSI 1.13
+		// removed the VolumeCondition field this used to go in.
+		csi.NodeServiceCapability_RPC_GET_VOLUME_HEALTH,
 	}
 	caps := make([]*csi.NodeServiceCapability, 0, len(rpc))
 	for _, t := range rpc {
@@ -178,7 +185,8 @@ func (d *Driver) NodeGetCapabilities(context.Context, *csi.NodeGetCapabilitiesRe
 // NodeGetVolumeStats answers what kubelet shows as PVC usage. DAOS has no
 // per-container quota, so statfs on the dfuse mount reports the pool's numbers:
 // that is what the application actually has left, which is the useful answer.
-// A dead dfuse answers ENOTCONN here, and saying so is the point.
+// A dead dfuse answers ENOTCONN here, and saying so is the point;
+// NodeGetVolumeHealth says the same in the form the CSI spec gives it.
 func (d *Driver) NodeGetVolumeStats(_ context.Context, req *csi.NodeGetVolumeStatsRequest) (*csi.NodeGetVolumeStatsResponse, error) {
 	if req.GetVolumeId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume id is required")
@@ -187,15 +195,23 @@ func (d *Driver) NodeGetVolumeStats(_ context.Context, req *csi.NodeGetVolumeSta
 	if path == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume path is required")
 	}
-	if _, err := os.Stat(path); err != nil {
+	if _, err := d.stat(path); err != nil {
 		if os.IsNotExist(err) {
 			return nil, status.Errorf(codes.NotFound, "volume path %s does not exist on node %s", path, d.cfg.NodeID)
 		}
 		return nil, status.Errorf(codes.Internal, "cannot stat %s: %v (is dfuse still running?)", path, err)
 	}
+	usage, err := statfsUsage(path)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "statfs %s: %v (is dfuse still running?)", path, err)
+	}
+	return &csi.NodeGetVolumeStatsResponse{Usage: usage}, nil
+}
+
+func statfsUsage(path string) ([]*csi.VolumeUsage, error) {
 	var st syscall.Statfs_t
 	if err := syscall.Statfs(path, &st); err != nil {
-		return nil, status.Errorf(codes.Internal, "statfs %s: %v (is dfuse still running?)", path, err)
+		return nil, err
 	}
 	bs := int64(st.Bsize)
 	total, free, avail := int64(st.Blocks)*bs, int64(st.Bfree)*bs, int64(st.Bavail)*bs
@@ -204,7 +220,7 @@ func (d *Driver) NodeGetVolumeStats(_ context.Context, req *csi.NodeGetVolumeSta
 		usage = append(usage, &csi.VolumeUsage{Unit: csi.VolumeUsage_INODES, Total: int64(st.Files),
 			Available: int64(st.Ffree), Used: int64(st.Files) - int64(st.Ffree)})
 	}
-	return &csi.NodeGetVolumeStatsResponse{Usage: usage}, nil
+	return usage, nil
 }
 
 // NodeStageVolume starts dfuse on the driver's own staging path for the volume.
@@ -230,6 +246,8 @@ func (d *Driver) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRe
 	if pool == "" || cont == "" {
 		return nil, status.Errorf(codes.InvalidArgument, "volume context needs %s and %s", ctxPool, ctxContainer)
 	}
+	d.lockVolume(id)
+	defer d.unlockVolume(id)
 	mnt := d.stagePath(id)
 	// Start is idempotent and is the only thing that knows whether the mount is
 	// really there; a Running() check here would publish a directory that dfuse
@@ -251,8 +269,13 @@ func (d *Driver) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRe
 			return nil, err
 		}
 	}
-	if err := d.saveState(volumeState{VolumeID: id, Pool: pool, Container: cont, SnapEpoch: src.SnapEpoch, Mount: mnt,
-		StagingTarget: req.GetStagingTargetPath()}); err != nil {
+	st := volumeState{VolumeID: id, Pool: pool, Container: cont, SnapEpoch: src.SnapEpoch, Mount: mnt,
+		StagingTarget: req.GetStagingTargetPath(), Remount: vc[ctxRemount] == "true"}
+	// a repeated stage (kubelet after a plugin restart) keeps the targets already published
+	if old, err := d.loadState(id); err == nil && old.Mount == mnt {
+		st.Targets = old.Targets
+	}
+	if err := d.saveState(st); err != nil {
 		return nil, status.Errorf(codes.Internal, "record state: %v", err)
 	}
 	// Do not bind the mount into kubelet's staging path. kubelet's UnmountDevice refuses to
@@ -269,6 +292,8 @@ func (d *Driver) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstageVolu
 	if id == "" || req.GetStagingTargetPath() == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume id and staging target path are required")
 	}
+	d.lockVolume(id)
+	defer d.unlockVolume(id)
 	// Only versions before the fix bound the staging path; unbind tolerates "not mounted".
 	if err := d.unbind(req.GetStagingTargetPath()); err != nil {
 		return nil, status.Errorf(codes.Internal, "unmount %s: %v", req.GetStagingTargetPath(), err)
@@ -298,6 +323,8 @@ func (d *Driver) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolu
 	if req.GetStagingTargetPath() == "" {
 		return nil, status.Error(codes.FailedPrecondition, "volume must be staged first")
 	}
+	d.lockVolume(id)
+	defer d.unlockVolume(id)
 	mnt := d.stagePath(id)
 	if !d.cfg.Fuse.Running(mnt) {
 		// plugin restarted and recovery did not bring it back: try once more from state
@@ -315,6 +342,9 @@ func (d *Driver) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolu
 	if err := d.bind(mnt, req.GetTargetPath(), readonly); err != nil {
 		return nil, status.Errorf(codes.Internal, "bind %s -> %s: %v", mnt, req.GetTargetPath(), err)
 	}
+	if err := d.recordTarget(id, req.GetTargetPath(), readonly, true); err != nil {
+		return nil, status.Errorf(codes.Internal, "record target: %v", err)
+	}
 	klog.InfoS("published", "volume", id, "target", req.GetTargetPath(), "readonly", readonly)
 	return &csi.NodePublishVolumeResponse{}, nil
 }
@@ -323,8 +353,13 @@ func (d *Driver) NodeUnpublishVolume(_ context.Context, req *csi.NodeUnpublishVo
 	if req.GetVolumeId() == "" || req.GetTargetPath() == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume id and target path are required")
 	}
+	d.lockVolume(req.GetVolumeId())
+	defer d.unlockVolume(req.GetVolumeId())
 	if err := d.unbind(req.GetTargetPath()); err != nil {
 		return nil, status.Errorf(codes.Internal, "unmount %s: %v", req.GetTargetPath(), err)
+	}
+	if err := d.recordTarget(req.GetVolumeId(), req.GetTargetPath(), false, false); err != nil {
+		return nil, status.Errorf(codes.Internal, "record target: %v", err)
 	}
 	return &csi.NodeUnpublishVolumeResponse{}, nil
 }
