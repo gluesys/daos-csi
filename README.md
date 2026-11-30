@@ -111,6 +111,8 @@ NodeStageVolume 1.06s(dfuse over ofi+verbs) → Publish → 쓰기·읽기 → U
   - **죽기 전에 열려 있던 파일(fd)은 돌아오지 않는다.** 새로 연 파일부터 정상이다.
   - pod 모드는 마운트 파드가 dfuse 를 그 자리에서 다시 띄운다. process 모드는 플러그인이 dfuse 를 다시 띄운다.
   - 기본값은 꺼짐이다. 정적 PV 는 `volumeAttributes.remountOnRecover: "true"` 로 켠다.
+- dfuse 가 비정상 종료(`kill -9`, 종료 유예 초과)하면 컨테이너 핸들이 열린 채 남는다. 그 볼륨을 지우면 operator 가
+  `DER_BUSY` 로 계속 재시도한다. 쓰는 파드가 없는지 확인한 뒤 `dmg pool evict <pool>` 로 그 풀의 핸들을 모두 닫으면 파기가 진행된다.
 
 ## 노드 drain 과 마운트 파드 (ADR-csi-002 5절)
 - 마운트 파드에는 preStop 훅이 있다. 이 노드의 파드가 그 마운트를 bind 하고 있는 동안 기다린 뒤 종료한다.

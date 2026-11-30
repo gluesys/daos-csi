@@ -359,3 +359,43 @@ e2e 에는 앞의 두 줄을 회귀 시험으로 넣는다. → daos-operator e2
 | `rollout restart` | 213 ms | 0 |
 
 **실기에서 얻은 것.** 마운트 파드 시험은 unstage 에서 끝내지 말고 볼륨 삭제(컨테이너 파기)까지 본다.
+
+## 부록 C. 2단계 구현과 레인 B 실기 (2026-11-30)
+
+**구현.** 드라이버는 daos-csi `feat/mount-pod-stage2`(8a7eb19), 차트는 daos-operator `feat/csi-mount-pod-stage2` 다. 4절과 5절에서 미뤄 둔 세 가지를 넣었다.
+
+- **preStop drain 대기(5절).**
+  - 마운트 파드가 kubelet 디렉터리를 읽기 전용·HostToContainer 로 본다.
+  - preStop 훅은 mountinfo 에서 자기 마운트와 장치 번호가 같은 `<kubelet>/pods/` 아래 마운트가 남아 있는 동안 기다린다.
+  - 상한은 `--mount-drain-wait`(기본 5분, 차트 `csi.mountPod.drainWait`)다. 종료 유예는 상한에 30초를 더한다.
+  - 정상 unstage 에서는 bind 가 이미 없어 바로 끝난다.
+- **감지와 보고(4절).**
+  - 플러그인이 10초마다 게시된 target 을 본다. ENOTCONN 이면 마운트 파드에 Event(`MountLost`·`Remounted`·`RemountFailed`)를 문제마다 한 번 남긴다.
+  - `NodeGetVolumeHealth`(GET_VOLUME_HEALTH)는 그 볼륨을 `INACCESSIBLE` 로 보고한다.
+- **`remountOnRecover`(4절).**
+  - 상태 파일에 게시된 target 과 읽기 전용 여부를 적는다.
+  - dfuse 가 돌아오면 target 마다 새 마운트를 다시 bind 한다. 앱 파드는 지우지 않는다.
+
+**본문과 다르게 정한 것:**
+- **VolumeCondition 대신 NodeGetVolumeHealth.** CSI 1.13 이 `NodeGetVolumeStats` 의 VolumeCondition 필드를 없애고 `NodeGetVolumeHealth`(알파)로 옮겼다.
+  `NodeGetVolumeStats` 는 지금처럼 오류로 답한다. 그 RPC 를 부르는 쿠버네티스 구성 요소는 아직 확인하지 못했으므로 **사람이 보는 신호는 Event 다.**
+- **Event 는 PVC·앱 파드가 아니라 마운트 파드에 남긴다.** 노드 플러그인의 권한은 자기 네임스페이스로 좁혀 두었다(3절).
+  차트 Role 에 events `create/patch` 만 더했다.
+- **다시 bind 는 죽은 마운트를 내리지 않고 그 위에 겹친다.** 첫 실기에서 죽은 target 을 내리고 새로 bind 했더니, 호스트 경로는 돌아왔지만 컨테이너의 `/data` 는 죽은 마운트 그대로였다.
+  컨테이너의 마운트는 target 마운트의 slave 복사본이라, 그 **위에** 올린 마운트만 전파된다(JuiceFS 와 같은 방식). 그래서 unpublish 는 마운트가 없어질 때까지 여러 번 내린다.
+
+**레인 B 실기.** 서버는 exaci5-2a(1 rank, NVMe), 클라이언트는 exaci5-2b 다. 노드 agent 를 쓰고 `drainWait` 는 2분으로 두었다.
+PVC 는 `remountOnRecover` 를 켠 것과 끈 것 두 개다. 앱 파드는 0.5초마다 새로 열어 덧붙이고, SIGTERM 을 받으면 10초 동안 1초마다 쓴다.
+
+| 시험 | 결과 |
+|---|---|
+| 마운트 파드 안의 dfuse 를 `kill -9`(remount 켬, 앱 HostToContainer) | 스크립트가 dfuse 를 다시 띄우고 플러그인이 다시 bind 했다. **쓰기가 약 9초 뒤 회복**(실패 17회), `Remounted` Event |
+| 같은 조작(remount 끔) | 계속 ENOTCONN. `MountLost` Event 한 번, 앱 파드는 그대로 |
+| 앱 파드와 마운트 파드를 같은 순간에 삭제(drain 의 동시 퇴출 재현) | **두 앱 모두 종료 중 10초 쓰기 10/10 성공.** 마운트 파드는 앱이 끝난 뒤 내려갔다(삭제 뒤 13초에 모두 사라짐) |
+| 앱이 쓰는 중에 마운트 파드만 삭제 | preStop 이 2분 기다린 뒤 종료, 141초 만에 사라짐(유예 150초). 그동안 쓰기 오류 0 |
+| 정상 unstage(앱 파드 삭제) | preStop 대기 없이 10초 안에 마운트 파드 종료 |
+| 쓰는 중에 노드 플러그인 `rollout restart`(1단계 회귀) | 쓰기 오류 0, 마운트 파드 그대로 |
+
+- `kubectl drain` 자체는 이번에 돌리지 않았다. 동시 퇴출은 위 셋째 줄로 재현했다. drain 과 클러스터 오토스케일러 확인(미결 3)은 남는다.
+- **볼륨 삭제가 `DER_BUSY` 로 걸렸다.** `kill -9` 로 죽인 dfuse 와, 상한을 넘겨 신호로 끝난 dfuse 가 컨테이너 핸들을 연 채 사라졌기 때문이다(부록 B-2 와 같은 성질).
+  `dmg pool evict` 뒤 두 컨테이너가 바로 파기됐다. dfuse 가 비정상 종료한 볼륨을 지울 때의 운영 절차로 README 에 적는다.
