@@ -186,7 +186,7 @@ B 만으로는 부족하다. HPC 작업은 파일을 오래 열어 둔다. 경�
 
 1. ~~노드 agent 재시작 시 떠 있는 dfuse 의 동작~~ → 영향 없음(부록 A-1). 남은 것: agent 가 없는 동안 rank 장애나 풀 맵 변경이 겹치는 경우, verbs provider.
 2. ~~dfuse 메모리~~ → 큐 1개 기준 볼륨당 100~160 MiB, 큐 하나당 30~40 MiB 추가(부록 A-2). 남은 것: verbs provider 와 큰 노드에서의 기본 스레드 수.
-3. preStop 대기로 drain 순서 문제가 실제로 풀리는지. `kubectl drain` 과 클러스터 오토스케일러 둘 다 확인한다.
+3. ~~preStop 대기로 drain 순서 문제가 실제로 풀리는지~~ → `kubectl drain` 실기 통과(부록 C), 클러스터 오토스케일러는 부록 D(마운트 파드에 safe-to-evict 표식).
 4. `system-node-critical` 을 CSI 네임스페이스에서 쓸 수 있는지. 클러스터의 ResourceQuota 나 admission 설정에 따라 다르다.
 5. 대상 환경의 노드당 예상 볼륨 수와 `maxPods`.
 6. HostToContainer 주입(4절)을 operator 웹훅으로 할지.
@@ -412,7 +412,7 @@ PVC 는 `remountOnRecover` 를 켠 것과 끈 것 두 개다. 앱 파드는 0.5�
 - 노드에 FUSE 마운트·상태 파일이 남지 않았다.
 - uncordon 뒤 앱과 마운트 파드가 다시 떴고, 종료 중에 쓴 마지막 기록이 볼륨에 남아 있었다.
 - 볼륨 삭제는 35초 만에 끝났다. dfuse 를 강제로 죽이지 않았으므로 `DER_BUSY` 가 없었다.
-- 클러스터 오토스케일러는 확인하지 않았다(미결 3 의 남은 부분).
+- 클러스터 오토스케일러는 부록 D 에서 다룬다.
 
 **리뷰 반영본 읽기 전용 실기 (d039c65).** 한 PVC 를 파드 둘이 HostToContainer 로 쓰고 dfuse 를 `kill -9` 했다.
 
@@ -426,3 +426,34 @@ peer group 기준 재실기(d742e57)도 세 경우 모두 같았다. 플러그�
 그래서 쓰기 + 읽기 전용은 실제 그룹 비교로 거부됐다.
 - **볼륨 삭제가 `DER_BUSY` 로 걸렸다.** `kill -9` 로 죽인 dfuse 와, 상한을 넘겨 신호로 끝난 dfuse 가 컨테이너 핸들을 연 채 사라졌기 때문이다(부록 B-2 와 같은 성질).
   `dmg pool evict` 뒤 두 컨테이너가 바로 파기됐다. dfuse 가 비정상 종료한 볼륨을 지울 때의 운영 절차로 README 에 적는다.
+
+## 부록 D. 클러스터 오토스케일러 (2026-12-01)
+
+**확인 방법.** cluster-autoscaler 1.31.5(레인 B 의 Kubernetes 1.31 과 같은 마이너)의 노드 축소 시뮬레이터(`simulator.RemovalSimulator`)를
+그대로 돌렸다. 마운트 파드는 `podSpec` 이 실제로 만드는 객체를 JSON 으로 뽑아 넣었고, 앱 파드는 ReplicaSet 소유다.
+후보 노드 n1 에 둘을 두고 빈 노드 n2 를 받을 곳으로 두었다. 1.37 의 규칙 목록·`replicatedKind`·로컬 볼륨 판정은 1.31 과 같다.
+
+| n1 의 파드 | 결과 |
+|---|---|
+| 앱만(process 모드) | 축소 가능 |
+| 앱 + 마운트 파드(표식 없음) | **막힘: NotReplicated.** 소유자가 Node 라서다. 오토스케일러는 ReplicationController·Job·ReplicaSet·StatefulSet 만 복제된 파드로 본다 |
+| 위 + `--skip-nodes-with-custom-controller-pods=false` | **막힘: LocalStorageRequested.** hostPath(staging·agent·dev·kubelet) 때문이다 |
+| 마운트 파드에 `safe-to-evict-local-volumes` 만 | 막힘(NotReplicated) |
+| 마운트 파드에 `safe-to-evict: "true"` | 축소 가능. 앱과 마운트 파드가 함께 옮길 대상이 된다 |
+
+**결정.** 마운트 파드에 `cluster-autoscaler.kubernetes.io/safe-to-evict: "true"` 를 기본으로 단다(`--mount-safe-to-evict`, 차트 `csi.mountPod.safeToEvict`).
+- 마운트 파드는 그 볼륨을 쓰는 앱 파드를 따라간다. 앱이 다른 노드로 가면 그 노드에서 stage 가 새 마운트 파드를 만든다.
+  노드 축소를 마운트 파드가 따로 막을 이유가 없다. process 모드와 같은 동작이 된다.
+- 오토스케일러의 실제 축출(`core/scaledown/actuation/drain.go`)은 우선순위 그룹마다 파드를 동시에 퇴출하고 사라질 때까지 기다린다.
+  `kubectl drain` 과 같은 형태라 부록 C 의 실기가 그대로 성립한다. `--drain-priority-config` 를 쓰면 낮은 우선순위부터 퇴출하므로
+  system-node-critical 인 마운트 파드가 마지막이 된다.
+- 종료 유예는 파드 값과 `--max-graceful-termination-sec`(기본 600초) 중 작은 값이다. 기본 drain wait 5분이면 유예 330초로 안에 든다.
+  570초를 넘기면 축소 때 잘리므로 플러그인이 시작할 때 경고한다.
+- PDB 가 앱 파드 퇴출을 막으면 마운트 파드는 drain wait 뒤 종료한다. `kubectl drain` 과 같은 성질이고 drain wait 의 한계다.
+- 플러그인이 재시작하면서 떠 있는 마운트 파드를 이어받을 때(Start·Recover), 표식을 설정에 맞게 patch 한다. 이전 빌드가 만든 파드도 교체 없이 표식을 얻는다.
+  - 단, preStop 대기가 없는 파드(2단계 이전)에는 달지 않는다. 오토스케일러가 종료 중인 앱 밑에서 dfuse 를 내리게 되기 때문이다.
+  - 시작 복구에서는 마운트가 돌아온 볼륨들의 표식을 **백그라운드에서** 다시 맞추고(`markAutoscaler` → `SyncAutoscalerMark`), 실패하면 복구 재시도와 같은 횟수·간격으로 다시 시도한다.
+    복구 루프는 볼륨을 직렬로 돌고 그 뒤에야 gRPC 를 받으므로, 표식 확인을 거기 두면 API 서버가 응답하지 않을 때 볼륨마다 API 제한 시간(15 s)이 쌓여 새 stage 까지 늦어진다.
+    `Recover` 자체와 stage 중(Start)의 실패는 로그만 남긴다. 재연결 루프도 `Recover` 를 쓰므로, 표식 때문에 돌아온 dfuse 의 재바인드를 건너뛰면 안 된다.
+- 실제 오토스케일러를 붙인 축소 실기는 하지 않았다. 레인 B 에는 노드를 지우고 만드는 클라우드 공급자가 없다.
+

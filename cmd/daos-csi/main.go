@@ -58,6 +58,7 @@ func main() {
 		mountPrio  = flag.String("mount-priority-class", "system-node-critical", "mount pod priority class")
 		pullSecret = flag.String("mount-pull-secrets", "", "image pull secrets for mount pods, comma separated")
 		drainWait  = flag.Duration("mount-drain-wait", 5*time.Minute, "how long a mount pod being deleted waits for pods still using its mount (preStop)")
+		safeEvict  = flag.Bool("mount-safe-to-evict", true, "mark mount pods cluster-autoscaler.kubernetes.io/safe-to-evict so the autoscaler can scale down a node with DAOS volumes (false: such nodes are kept)")
 	)
 	flag.Parse()
 	cfg := driver.Config{Name: *name, NodeID: *nodeID, Mode: driver.Mode(*mode), Endpoint: *endpoint, Namespace: *namespace, StagingDir: *stagingDir, KubeletDir: *kubeletDir}
@@ -109,7 +110,12 @@ func main() {
 			}
 			cfg.Fuse = &driver.PodRunner{Client: cs, Namespace: *mountNS, NodeName: *nodeID, Image: *mountImage, StagingDir: *stagingDir,
 				AgentDir: *agentDir, Args: extra, Memory: *mountMem, PriorityClassName: *mountPrio, PullSecrets: secrets, Mounter: m,
-				KubeletDir: *kubeletDir, DrainWait: *drainWait}
+				KubeletDir: *kubeletDir, DrainWait: *drainWait, BlockScaleDown: !*safeEvict}
+			// the autoscaler caps each pod's grace at --max-graceful-termination-sec (600 s by
+			// default); a longer drain wait is cut short there
+			if *safeEvict && *drainWait+30*time.Second > 10*time.Minute {
+				klog.Warningf("--mount-drain-wait %s plus the 30 s stop exceeds the cluster autoscaler's default 10 minute grace cap; a scale-down cuts it short", *drainWait)
+			}
 		default:
 			klog.Fatalf("--mount-mode must be process or pod, not %q", *mountMode)
 		}

@@ -26,6 +26,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -53,7 +54,7 @@ func newTestPodRunner(mounts *fakeMounts, args ...string) (*PodRunner, *fake.Cli
 func restarted(r *PodRunner) *PodRunner {
 	return &PodRunner{Client: r.Client, Namespace: r.Namespace, NodeName: r.NodeName, Image: r.Image, StagingDir: r.StagingDir,
 		AgentDir: r.AgentDir, Args: r.Args, Memory: r.Memory, PriorityClassName: r.PriorityClassName, Mounter: r.Mounter, Timeout: r.Timeout, stat: r.stat,
-		KubeletDir: r.KubeletDir, DrainWait: r.DrainWait}
+		KubeletDir: r.KubeletDir, DrainWait: r.DrainWait, BlockScaleDown: r.BlockScaleDown}
 }
 
 func countActions(cs *fake.Clientset, verb string) int {
@@ -775,5 +776,172 @@ func TestRecoveryInPodModeDoesNotRecreateAGonePod(t *testing.T) {
 	_ = d2.recoverMounts(ctx)
 	if countActions(cs, "create") != creates {
 		t.Fatal("startup recovery must not create the gone mount pod")
+	}
+}
+
+// A mount pod is owned by its Node and uses hostPath, so the cluster autoscaler would
+// keep its node for good; the safe-to-evict annotation lets the node go, and an adopted
+// pod (an earlier build's, or after the setting changed) is brought in line without
+// being replaced.
+func TestMountPodLetsTheAutoscalerScaleDownItsNode(t *testing.T) {
+	ctx := context.Background()
+	src := FuseSource{Pool: "pu", Container: "cu"}
+	mp := "/var/lib/daos-csi/mounts/pvc-1"
+	ann := func(cs *fake.Clientset, r *PodRunner) (string, bool) {
+		p, err := cs.CoreV1().Pods("daos-system").Get(ctx, r.PodName(mp), metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, ok := p.Annotations[AnnSafeToEvict]
+		return v, ok
+	}
+
+	mounts := newFakeMounts()
+	mounts.mounts[mp] = "dfuse"
+	r, cs := newTestPodRunner(mounts)
+	if err := r.Start(ctx, src, mp); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := ann(cs, r); v != "true" {
+		t.Fatalf("default mount pod: %s = %q, want \"true\"", AnnSafeToEvict, v)
+	}
+
+	// the setting turned off: a restarted plugin adopts the pod and drops the annotation
+	off := restarted(r)
+	off.BlockScaleDown = true
+	if err := off.Start(ctx, src, mp); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := ann(cs, r); ok {
+		t.Fatalf("BlockScaleDown: annotation still %q after adoption", v)
+	}
+	// and back on through startup recovery
+	on := restarted(off)
+	on.BlockScaleDown = false
+	if err := on.Recover(ctx, src, mp); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := ann(cs, r); v != "true" {
+		t.Fatalf("recovery left %s = %q", AnnSafeToEvict, v)
+	}
+	if n, d := countActions(cs, "create"), countActions(cs, "delete"); n != 1 || d != 0 {
+		t.Fatalf("the annotation must not replace the pod: creates=%d deletes=%d", n, d)
+	}
+	if p := countActions(cs, "patch"); p != 2 {
+		t.Fatalf("patches = %d, want 2 (one per change, none when already right)", p)
+	}
+
+	// a pod created with BlockScaleDown has none
+	mounts2 := newFakeMounts()
+	mounts2.mounts[mp] = "dfuse"
+	r2, cs2 := newTestPodRunner(mounts2)
+	r2.BlockScaleDown = true
+	if err := r2.Start(ctx, src, mp); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := ann(cs2, r2); ok {
+		t.Fatalf("BlockScaleDown pod carries %s = %q", AnnSafeToEvict, v)
+	}
+}
+
+// A mount pod made before stage 2 has no preStop drain wait: marking it safe to evict
+// would let the autoscaler stop dfuse under applications still shutting down, so
+// adoption leaves it unmarked (and does not replace it).
+func TestMountPodWithoutDrainWaitIsNotMarkedSafeToEvict(t *testing.T) {
+	ctx := context.Background()
+	src := FuseSource{Pool: "pu", Container: "cu"}
+	mp := "/var/lib/daos-csi/mounts/pvc-1"
+	mounts := newFakeMounts()
+	mounts.mounts[mp] = "dfuse"
+	r, cs := newTestPodRunner(mounts)
+	old, err := r.podSpec(r.PodName(mp), src, mp, "node-a-uid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.Spec.Containers[0].Lifecycle = nil // as the stage 1 build made it
+	delete(old.Annotations, AnnSafeToEvict)
+	old.Status.Phase = corev1.PodRunning
+	if _, err := cs.CoreV1().Pods("daos-system").Create(ctx, old, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	cs.ClearActions()
+	if err := restarted(r).Recover(ctx, src, mp); err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted(r).Start(ctx, src, mp); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := cs.CoreV1().Pods("daos-system").Get(ctx, r.PodName(mp), metav1.GetOptions{})
+	if v, ok := p.Annotations[AnnSafeToEvict]; ok {
+		t.Fatalf("a pod without the drain wait was marked %s=%q", AnnSafeToEvict, v)
+	}
+	if c, d, pa := countActions(cs, "create"), countActions(cs, "delete"), countActions(cs, "patch"); c+d+pa != 0 {
+		t.Fatalf("adoption changed the pod: creates=%d deletes=%d patches=%d", c, d, pa)
+	}
+}
+
+// A failed annotation patch does not fail startup recovery (gRPC waits for it), but
+// the background markAutoscaler tries again without a new stage or restart and fixes
+// the pod in place. Recover itself (which the repair loop uses too) does not fail
+// over it either: a dfuse that is back must still be bound again.
+func TestRecoveryRetriesAFailedAnnotationPatch(t *testing.T) {
+	ctx := context.Background()
+	mounts := newFakeMounts()
+	r, cs := newTestPodRunner(mounts)
+	stagingDir := t.TempDir()
+	r.StagingDir = stagingDir
+	d, err := New(Config{Endpoint: "unix:///tmp/x.sock", NodeID: "node-a", Containers: newFakeCRs(), Namespace: "n", Mounter: mounts, Fuse: r,
+		StagingDir: stagingDir, KubeletDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.mountinfo = filepath.Join(t.TempDir(), "none")
+	staging := filepath.Join(t.TempDir(), "staging")
+	vc := map[string]string{ctxPool: "kv", ctxContainer: "pvc-1", ctxPoolUUID: "pu", ctxContUUID: "cu"}
+	mnt := d.stagePath("pvc-1")
+	mounts.mounts[mnt] = "dfuse"
+	if _, err := d.NodeStageVolume(ctx, &csi.NodeStageVolumeRequest{VolumeId: "pvc-1", StagingTargetPath: staging, VolumeCapability: rwx(), VolumeContext: vc}); err != nil {
+		t.Fatal(err)
+	}
+	marked := func() bool {
+		p, _ := cs.CoreV1().Pods("daos-system").Get(ctx, r.PodName(mnt), metav1.GetOptions{})
+		return p.Annotations[AnnSafeToEvict] == "true"
+	}
+	if !marked() {
+		t.Fatal("staged mount pod is not marked")
+	}
+	// the direct Recover below, then startup recovery's Recover and the first
+	// markAutoscaler pass; after that the API is back
+	var fails int32 = 3
+	cs.PrependReactor("patch", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if atomic.AddInt32(&fails, -1) >= 0 {
+			return true, nil, fmt.Errorf("apiserver unavailable")
+		}
+		return false, nil, nil
+	})
+	off := restarted(r)
+	off.BlockScaleDown = true
+	src := FuseSource{Pool: "pu", Container: "cu"}
+	if err := off.Recover(ctx, src, mnt); err != nil {
+		t.Fatalf("Recover must not fail over the annotation (the repair rebinds after it): %v", err)
+	}
+	d2 := restartedDriver(d, off)
+	d2.cfg.Fuse.(*PodRunner).BlockScaleDown = true
+	d2.recoveryRetries, d2.recoveryInterval = 3, 10*time.Millisecond
+	if err := d2.recoverMounts(ctx); err != nil {
+		t.Fatalf("a failed patch must not fail startup recovery: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for marked() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if marked() {
+		t.Fatal("markAutoscaler did not remove the annotation")
+	}
+	if c, del := countActions(cs, "create"), countActions(cs, "delete"); c != 1 || del != 0 {
+		t.Fatalf("the pod must not be replaced: creates=%d deletes=%d", c, del)
+	}
+	if left := atomic.LoadInt32(&fails); left >= 0 {
+		t.Fatalf("the background pass did not hit the failing patch (left %d)", left)
 	}
 }

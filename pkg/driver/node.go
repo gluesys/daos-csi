@@ -167,12 +167,18 @@ func (d *Driver) recoverMounts(ctx context.Context) error {
 		// listening yet. The dmg/daos Jobs wait for the socket the same way.
 		waitForAgentSocket(ctx, 60*time.Second)
 	}
-	var pending []*volumeState
+	var pending, back []*volumeState
 	for _, s := range states {
 		if err := d.recoverOne(ctx, s); err != nil {
 			errs = append(errs, s.VolumeID+": "+err.Error())
 			pending = append(pending, s)
+		} else {
+			back = append(back, s)
 		}
+	}
+	if len(back) > 0 {
+		// off the startup path: gRPC is not served until this function returns
+		go d.markAutoscaler(ctx, back)
 	}
 	if len(pending) > 0 {
 		// Not fatal: the dead binds are cleared, so kubelet can call NodeStage
@@ -427,6 +433,46 @@ func (d *Driver) recoverOne(ctx context.Context, s *volumeState) error {
 	return nil
 }
 
+// autoscalerMarker is the part of PodRunner that keeps the mount pod's
+// cluster-autoscaler annotation in line with the setting (ADR-csi-002 appendix D).
+type autoscalerMarker interface {
+	SyncAutoscalerMark(ctx context.Context, mountpoint string) error
+}
+
+// markAutoscaler makes sure the recovered mounts' pods carry the annotation the
+// setting asks for. Recover already tried once and only logged a failure, so this
+// checks again and retries, in the background: an API server that does not answer
+// must not hold up NodeStage for every other volume.
+func (d *Driver) markAutoscaler(ctx context.Context, mounts []*volumeState) {
+	m, ok := d.cfg.Fuse.(autoscalerMarker)
+	if !ok {
+		return
+	}
+	for attempt := 0; len(mounts) > 0; attempt++ {
+		if attempt > 0 {
+			if attempt > d.recoveryRetries {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(d.recoveryInterval):
+			}
+		}
+		var still []*volumeState
+		for _, s := range mounts {
+			if err := m.SyncAutoscalerMark(ctx, s.Mount); err != nil {
+				klog.InfoS("mount pod autoscaler annotation not set yet", "volume", s.VolumeID, "attempt", attempt, "err", err)
+				still = append(still, s)
+			}
+		}
+		mounts = still
+	}
+	for _, s := range mounts {
+		klog.ErrorS(nil, "gave up on the mount pod autoscaler annotation; the next plugin start tries again", "volume", s.VolumeID)
+	}
+}
+
 // retryRecovery keeps trying the mounts that did not come back at startup.
 func (d *Driver) retryRecovery(ctx context.Context, pending []*volumeState) {
 	for attempt := 1; attempt <= d.recoveryRetries && len(pending) > 0; attempt++ {
@@ -435,12 +481,17 @@ func (d *Driver) retryRecovery(ctx context.Context, pending []*volumeState) {
 			return
 		case <-time.After(d.recoveryInterval):
 		}
-		var still []*volumeState
+		var still, back []*volumeState
 		for _, s := range pending {
 			if err := d.recoverOne(ctx, s); err != nil {
 				klog.InfoS("mount recovery retry failed", "volume", s.VolumeID, "attempt", attempt, "err", err)
 				still = append(still, s)
+			} else {
+				back = append(back, s)
 			}
+		}
+		if len(back) > 0 {
+			go d.markAutoscaler(ctx, back)
 		}
 		pending = still
 	}

@@ -875,3 +875,60 @@ func TestVolumesOutsideTheDriverNamespaceCarryIt(t *testing.T) {
 		t.Fatal("DeleteVolume must find the container in its namespace")
 	}
 }
+
+// stuckMarker is a Fuse whose autoscaler annotation call hangs, like an API
+// server that does not answer.
+type stuckMarker struct {
+	*fakeFuse
+	release chan struct{}
+	called  chan string
+}
+
+func (f *stuckMarker) SyncAutoscalerMark(ctx context.Context, mountpoint string) error {
+	f.called <- mountpoint
+	select {
+	case <-f.release:
+	case <-ctx.Done():
+	}
+	return nil
+}
+
+// The annotation check runs off the startup path: gRPC is served only after
+// recoverMounts returns, so a slow API server must not hold up NodeStage for
+// every volume on the node.
+func TestStartupRecoveryDoesNotWaitForTheAutoscalerAnnotation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	fuse, mounts := newFakeFuse(), newFakeMounts()
+	d := newTestDriver(t, newFakeCRs(), fuse, mounts)
+	vc := map[string]string{ctxPool: "kv", ctxContainer: "pvc-7", ctxPoolUUID: "pu", ctxContUUID: "cu"}
+	for _, v := range []string{"pvc-7", "pvc-8"} {
+		staging := filepath.Join(t.TempDir(), "staging")
+		if _, err := d.NodeStageVolume(ctx, &csi.NodeStageVolumeRequest{VolumeId: v, StagingTargetPath: staging, VolumeCapability: rwx(), VolumeContext: vc}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stuck := &stuckMarker{fakeFuse: newFakeFuse(), release: make(chan struct{}), called: make(chan string, 4)}
+	defer close(stuck.release)
+	d2, _ := New(Config{Endpoint: "unix:///tmp/x.sock", NodeID: "n", Containers: newFakeCRs(), Namespace: "ns", Mounter: mounts, Fuse: stuck, StagingDir: d.cfg.StagingDir})
+	done := make(chan error, 1)
+	go func() { done <- d2.recoverMounts(ctx) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("startup recovery waited for the annotation")
+	}
+	for _, v := range []string{"pvc-7", "pvc-8"} {
+		if !stuck.Running(d2.stagePath(v)) {
+			t.Fatalf("%s: dfuse must be back", v)
+		}
+	}
+	select {
+	case <-stuck.called:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the annotation was never checked")
+	}
+}

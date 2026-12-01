@@ -45,10 +45,15 @@ const (
 	LabelMountNode = "csi.daos.gluesys.com/node"
 	// LabelMountPod marks daos-csi's mount pods and nothing else: drain them last
 	// with kubectl drain --pod-selector='!csi.daos.gluesys.com/mount-pod' first.
-	LabelMountPod    = "csi.daos.gluesys.com/mount-pod"
-	ComponentMount   = "mount"
-	AnnMountpoint    = "csi.daos.gluesys.com/mountpoint"
-	AnnMountSource   = "csi.daos.gluesys.com/source"
+	LabelMountPod  = "csi.daos.gluesys.com/mount-pod"
+	ComponentMount = "mount"
+	AnnMountpoint  = "csi.daos.gluesys.com/mountpoint"
+	AnnMountSource = "csi.daos.gluesys.com/source"
+	// AnnSafeToEvict tells the cluster autoscaler a mount pod does not hold its node:
+	// owned by the Node and using hostPath, it would otherwise keep every node with a
+	// DAOS volume from being scaled down. The mount follows the pods that use it, and
+	// preStop keeps it until they are gone (ADR-csi-002 appendix D).
+	AnnSafeToEvict   = "cluster-autoscaler.kubernetes.io/safe-to-evict"
 	mountPodPrefix   = "daos-mnt-"
 	agentDirInPod    = "/var/run/daos_agent"
 	defaultPodWait   = 90 * time.Second
@@ -166,6 +171,9 @@ type PodRunner struct {
 	KubeletDir string
 	// DrainWait bounds the preStop wait; 0 = 5 minutes.
 	DrainWait time.Duration
+	// BlockScaleDown leaves AnnSafeToEvict off, so the cluster autoscaler keeps
+	// every node that has a mount pod. Default (false): mount pods carry it.
+	BlockScaleDown bool
 	// APITimeout bounds each API call made without a caller deadline (Running,
 	// recovery's listing); 0 = 15s. A stuck API server must not keep the plugin
 	// from serving or a publish handler waiting forever.
@@ -244,10 +252,57 @@ func (r *PodRunner) Start(ctx context.Context, src FuseSource, mountpoint string
 			return fmt.Errorf("create mount pod %s: %w", name, err)
 		}
 		klog.InfoS("created mount pod", "pod", name, "source", src.String(), "mountpoint", mountpoint)
-	} else if r.mounted(mountpoint) {
-		return nil // adopt: a plugin restart finds its mounts still serving
+	} else {
+		if err := r.syncSafeToEvict(ctx, pod); err != nil {
+			// not worth failing a stage over; startup recovery retries it
+			klog.ErrorS(err, "mount pod autoscaler annotation", "pod", name)
+		}
+		if r.mounted(mountpoint) {
+			return nil // adopt: a plugin restart finds its mounts still serving
+		}
 	}
 	return r.waitMounted(ctx, name, mountpoint)
+}
+
+// annotations a mount pod gets beyond its mountpoint and source.
+func (r *PodRunner) extraAnnotations(ann map[string]string) map[string]string {
+	if !r.BlockScaleDown {
+		ann[AnnSafeToEvict] = "true"
+	}
+	return ann
+}
+
+// syncSafeToEvict brings an adopted pod's AnnSafeToEvict in line with this plugin's
+// setting: pods an earlier build made have none, and the setting may have changed.
+// A pod without the preStop drain wait (made before mount pod stage 2) does not get
+// it: the autoscaler would stop its dfuse under applications still shutting down.
+// Such a pod keeps its node until the volume is staged again (ADR-csi-002 §5 drain).
+func (r *PodRunner) syncSafeToEvict(ctx context.Context, p *corev1.Pod) error {
+	want := !r.BlockScaleDown && hasDrainWait(p)
+	if (p.Annotations[AnnSafeToEvict] == "true") == want {
+		return nil
+	}
+	val := "null"
+	if want {
+		val = `"true"`
+	}
+	patch := fmt.Sprintf(`{"metadata":{"annotations":{%q:%s}}}`, AnnSafeToEvict, val)
+	actx, cancel := r.apiContext(ctx)
+	defer cancel()
+	if _, err := r.Client.CoreV1().Pods(r.Namespace).Patch(actx, p.Name, types.MergePatchType, []byte(patch), metav1.PatchOptions{}); err != nil {
+		return fmt.Errorf("set %s=%t on mount pod %s: %w", AnnSafeToEvict, want, p.Name, err)
+	}
+	return nil
+}
+
+// hasDrainWait: the pod's dfuse container waits in preStop for the pods using the mount.
+func hasDrainWait(p *corev1.Pod) bool {
+	for _, c := range p.Spec.Containers {
+		if c.Name == "dfuse" && c.Lifecycle != nil && c.Lifecycle.PreStop != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // reusable: the pod serves this source and can still come up.
@@ -497,10 +552,33 @@ func (r *PodRunner) Recover(ctx context.Context, _ FuseSource, mountpoint string
 	case p.DeletionTimestamp != nil || p.Status.Phase == corev1.PodFailed || p.Status.Phase == corev1.PodSucceeded:
 		return fmt.Errorf("mount pod %s is stopping or ended (%s); the repair does not replace it", name, p.Status.Phase)
 	}
+	// the repair loop calls this too: the annotation must not stand between a dfuse
+	// that is back and its rebind. Startup recovery checks again in the background
+	// (Driver.markAutoscaler).
+	if err := r.syncSafeToEvict(ctx, p); err != nil {
+		klog.ErrorS(err, "mount pod autoscaler annotation", "pod", name)
+	}
 	if r.mounted(mountpoint) {
 		return nil
 	}
 	return r.waitMounted(ctx, name, mountpoint)
+}
+
+// SyncAutoscalerMark brings the mount pod's AnnSafeToEvict in line with the
+// setting and says when it could not. Startup recovery calls it, in the background,
+// for each mount that came back and retries a failure (Driver.markAutoscaler).
+func (r *PodRunner) SyncAutoscalerMark(ctx context.Context, mountpoint string) error {
+	name := r.PodName(mountpoint)
+	actx, cancel := r.apiContext(ctx)
+	p, err := r.Client.CoreV1().Pods(r.Namespace).Get(actx, name, metav1.GetOptions{})
+	cancel()
+	switch {
+	case apierrors.IsNotFound(err):
+		return nil
+	case err != nil:
+		return fmt.Errorf("get mount pod %s: %w", name, err)
+	}
+	return r.syncSafeToEvict(ctx, p)
 }
 
 // apiContext bounds one API call by APITimeout unless the caller's deadline is sooner.
@@ -601,7 +679,7 @@ func (r *PodRunner) podSpec(name string, src FuseSource, mountpoint string, owne
 			Name: name, Namespace: r.Namespace,
 			Labels:          map[string]string{LabelComponent: ComponentMount, LabelManagedBy: "daos-csi", LabelMountNode: nodeLabelValue(r.NodeName), LabelMountPod: "true"},
 			OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Node", Name: r.NodeName, UID: owner, Controller: ptr.To(true)}},
-			Annotations:     map[string]string{AnnMountpoint: mountpoint, AnnMountSource: src.String()},
+			Annotations:     r.extraAnnotations(map[string]string{AnnMountpoint: mountpoint, AnnMountSource: src.String()}),
 		},
 		Spec: corev1.PodSpec{
 			NodeName:          r.NodeName, // no scheduler: it must run here, and at once
