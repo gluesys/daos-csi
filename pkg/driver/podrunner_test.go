@@ -53,7 +53,7 @@ func newTestPodRunner(mounts *fakeMounts, args ...string) (*PodRunner, *fake.Cli
 func restarted(r *PodRunner) *PodRunner {
 	return &PodRunner{Client: r.Client, Namespace: r.Namespace, NodeName: r.NodeName, Image: r.Image, StagingDir: r.StagingDir,
 		AgentDir: r.AgentDir, Args: r.Args, Memory: r.Memory, PriorityClassName: r.PriorityClassName, Mounter: r.Mounter, Timeout: r.Timeout, stat: r.stat,
-		KubeletDir: r.KubeletDir, DrainWait: r.DrainWait}
+		KubeletDir: r.KubeletDir, DrainWait: r.DrainWait, BlockScaleDown: r.BlockScaleDown}
 }
 
 func countActions(cs *fake.Clientset, verb string) int {
@@ -775,5 +775,70 @@ func TestRecoveryInPodModeDoesNotRecreateAGonePod(t *testing.T) {
 	_ = d2.recoverMounts(ctx)
 	if countActions(cs, "create") != creates {
 		t.Fatal("startup recovery must not create the gone mount pod")
+	}
+}
+
+// A mount pod is owned by its Node and uses hostPath, so the cluster autoscaler would
+// keep its node for good; the safe-to-evict annotation lets the node go, and an adopted
+// pod (an earlier build's, or after the setting changed) is brought in line without
+// being replaced.
+func TestMountPodLetsTheAutoscalerScaleDownItsNode(t *testing.T) {
+	ctx := context.Background()
+	src := FuseSource{Pool: "pu", Container: "cu"}
+	mp := "/var/lib/daos-csi/mounts/pvc-1"
+	ann := func(cs *fake.Clientset, r *PodRunner) (string, bool) {
+		p, err := cs.CoreV1().Pods("daos-system").Get(ctx, r.PodName(mp), metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, ok := p.Annotations[AnnSafeToEvict]
+		return v, ok
+	}
+
+	mounts := newFakeMounts()
+	mounts.mounts[mp] = "dfuse"
+	r, cs := newTestPodRunner(mounts)
+	if err := r.Start(ctx, src, mp); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := ann(cs, r); v != "true" {
+		t.Fatalf("default mount pod: %s = %q, want \"true\"", AnnSafeToEvict, v)
+	}
+
+	// the setting turned off: a restarted plugin adopts the pod and drops the annotation
+	off := restarted(r)
+	off.BlockScaleDown = true
+	if err := off.Start(ctx, src, mp); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := ann(cs, r); ok {
+		t.Fatalf("BlockScaleDown: annotation still %q after adoption", v)
+	}
+	// and back on through startup recovery
+	on := restarted(off)
+	on.BlockScaleDown = false
+	if err := on.Recover(ctx, src, mp); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := ann(cs, r); v != "true" {
+		t.Fatalf("recovery left %s = %q", AnnSafeToEvict, v)
+	}
+	if n, d := countActions(cs, "create"), countActions(cs, "delete"); n != 1 || d != 0 {
+		t.Fatalf("the annotation must not replace the pod: creates=%d deletes=%d", n, d)
+	}
+	if p := countActions(cs, "patch"); p != 2 {
+		t.Fatalf("patches = %d, want 2 (one per change, none when already right)", p)
+	}
+
+	// a pod created with BlockScaleDown has none
+	mounts2 := newFakeMounts()
+	mounts2.mounts[mp] = "dfuse"
+	r2, cs2 := newTestPodRunner(mounts2)
+	r2.BlockScaleDown = true
+	if err := r2.Start(ctx, src, mp); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := ann(cs2, r2); ok {
+		t.Fatalf("BlockScaleDown pod carries %s = %q", AnnSafeToEvict, v)
 	}
 }

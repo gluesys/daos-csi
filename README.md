@@ -129,6 +129,15 @@ NodeStageVolume 1.06s(dfuse over ofi+verbs) → Publish → 쓰기·읽기 → U
   - 정상 unstage 에서는 bind 가 이미 없으므로 바로 끝난다.
 - 이 버전 이전에 만든 마운트 파드에는 훅이 없다. 그 볼륨이 unstage 된 뒤 새로 stage 될 때 훅이 있는 파드로 바뀐다.
   그 전까지는 ADR-csi-002 5절의 3단계 drain 절차를 쓴다.
+- **클러스터 오토스케일러.** 마운트 파드는 소유자가 Node 이고 hostPath 를 써서, 그대로 두면 오토스케일러가 옮길 수 없는 파드로 보고
+  DAOS 볼륨이 붙은 노드를 축소하지 않는다. 그래서 마운트 파드에 `cluster-autoscaler.kubernetes.io/safe-to-evict: "true"` 를 단다
+  (`--mount-safe-to-evict`, 기본 켬). 마운트는 그것을 쓰는 앱 파드를 따라가므로, 노드 축소 여부는 앱 파드만으로 정해진다.
+  - 축소할 때 오토스케일러는 앱 파드와 마운트 파드를 함께 퇴출한다. 위 preStop 이 앱이 끝날 때까지 마운트를 지킨다.
+  - 오토스케일러는 파드마다 종료 유예를 `--max-graceful-termination-sec`(기본 600초)로 자른다. `--mount-drain-wait` 를 570초보다 길게 두면
+    축소 때 그만큼 기다리지 못한다(시작 로그에 경고).
+  - PDB 때문에 앱 파드가 퇴출되지 못하면 마운트 파드는 `--mount-drain-wait` 뒤 종료한다. `kubectl drain` 과 같은 성질이다.
+  - `--mount-safe-to-evict=false` 면 표식을 달지 않는다(DAOS 볼륨이 붙은 노드는 축소하지 않음). 재시작한 플러그인은 떠 있는 마운트 파드의
+    표식을 설정에 맞게 고친다(파드는 교체하지 않음).
 
 ## 알려진 제한 (Phase 2)
 - 노드 플러그인 재시작·업그레이드 중 그 노드의 DAOS PV I/O 가 끊긴다(FUSE). 상태 파일로 드라이버 쪽 dfuse 마운트는 다시 띄우지만,
