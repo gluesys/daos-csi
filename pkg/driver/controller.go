@@ -107,6 +107,10 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 			return nil, status.Errorf(codes.InvalidArgument, "unsupported access mode %s", c.GetAccessMode().GetMode())
 		}
 	}
+	remount, err := boolParam(req.GetParameters(), ParamRemountOnRecover)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
 	// A volume from a snapshot: read-only access is the snapshot itself (no copy);
 	// any writable access mode makes a new container daos-operator fills with a
 	// copy of the snapshot (DaosContainer spec.restoreFrom).
@@ -121,7 +125,11 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 			readOnly = readOnly && readOnlyCapability(c)
 		}
 		if readOnly {
-			return d.volumeFromSnapshot(ctx, req, snap.GetSnapshotId())
+			resp, err := d.volumeFromSnapshot(ctx, req, snap.GetSnapshotId())
+			if err == nil && remount {
+				resp.Volume.VolumeContext[ctxRemount] = "true"
+			}
+			return resp, err
 		}
 		restoreNS, restoreFrom = d.splitID(snap.GetSnapshotId())
 		st, err := d.cfg.Containers.GetSnapshot(ctx, restoreNS, restoreFrom)
@@ -246,12 +254,26 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 	if restoreFrom == "" {
 		owner.context(vc)
 	}
+	if remount {
+		vc[ctxRemount] = "true"
+	}
 	return &csi.CreateVolumeResponse{Volume: &csi.Volume{
 		VolumeId:      id,
 		CapacityBytes: req.GetCapacityRange().GetRequiredBytes(),
 		ContentSource: req.GetVolumeContentSource(),
 		VolumeContext: vc,
 	}}, nil
+}
+
+// boolParam reads an optional "true"/"false" StorageClass parameter.
+func boolParam(p map[string]string, key string) (bool, error) {
+	switch p[key] {
+	case "", "false":
+		return false, nil
+	case "true":
+		return true, nil
+	}
+	return false, fmt.Errorf("%s must be true or false: %q", key, p[key])
 }
 
 // containerLabel keeps DAOS's 127-byte label limit: long PV names are shortened

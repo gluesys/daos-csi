@@ -359,3 +359,70 @@ e2e 에는 앞의 두 줄을 회귀 시험으로 넣는다. → daos-operator e2
 | `rollout restart` | 213 ms | 0 |
 
 **실기에서 얻은 것.** 마운트 파드 시험은 unstage 에서 끝내지 말고 볼륨 삭제(컨테이너 파기)까지 본다.
+
+## 부록 C. 2단계 구현과 레인 B 실기 (2026-11-30)
+
+**구현.** 드라이버는 daos-csi `feat/mount-pod-stage2`(8a7eb19, 리뷰 반영 d039c65), 차트는 daos-operator `feat/csi-mount-pod-stage2` 다. 4절과 5절에서 미뤄 둔 세 가지를 넣었다.
+
+- **preStop drain 대기(5절).**
+  - 마운트 파드가 kubelet 디렉터리를 읽기 전용·HostToContainer 로 본다.
+  - preStop 훅은 mountinfo 에서 자기 마운트와 장치 번호가 같은 `<kubelet>/pods/` 아래 마운트가 남아 있는 동안 기다린다.
+  - 상한은 `--mount-drain-wait`(기본 5분, 차트 `csi.mountPod.drainWait`)다. 종료 유예는 상한에 30초를 더한다.
+  - 정상 unstage 에서는 bind 가 이미 없어 바로 끝난다.
+- **감지와 보고(4절).**
+  - 플러그인이 10초마다 게시된 target 을 본다. ENOTCONN 이면 마운트 파드에 Event(`MountLost`·`Remounted`·`RemountFailed`)를 문제마다 한 번 남긴다.
+  - `NodeGetVolumeHealth`(GET_VOLUME_HEALTH)는 그 볼륨을 `INACCESSIBLE` 로 보고한다.
+- **`remountOnRecover`(4절).**
+  - 상태 파일에 게시된 target 과 읽기 전용 여부를 적는다.
+  - dfuse 가 돌아오면 target 마다 새 마운트를 다시 bind 한다. 앱 파드는 지우지 않는다.
+
+**본문과 다르게 정한 것:**
+- **VolumeCondition 대신 NodeGetVolumeHealth.** CSI 1.13 이 `NodeGetVolumeStats` 의 VolumeCondition 필드를 없애고 `NodeGetVolumeHealth`(알파)로 옮겼다.
+  `NodeGetVolumeStats` 는 지금처럼 오류로 답한다. 그 RPC 를 부르는 쿠버네티스 구성 요소는 아직 확인하지 못했으므로 **사람이 보는 신호는 Event 다.**
+- **Event 는 PVC·앱 파드가 아니라 마운트 파드에 남긴다.** 노드 플러그인의 권한은 자기 네임스페이스로 좁혀 두었다(3절).
+  차트 Role 에 events `create/patch` 만 더했다.
+- **다시 bind 는 죽은 마운트를 내리지 않고 그 위에 겹친다.** 첫 실기에서 죽은 target 을 내리고 새로 bind 했더니, 호스트 경로는 돌아왔지만 컨테이너의 `/data` 는 죽은 마운트 그대로였다.
+  컨테이너의 마운트는 target 마운트의 slave 복사본이라, 그 **위에** 올린 마운트만 전파된다(JuiceFS 와 같은 방식). 그래서 unpublish 는 마운트가 없어질 때까지 여러 번 내린다.
+- **다시 bind 는 peer group 마다 한 번이다.** 한 마운트를 bind 한 target 들은 하나의 peer group 이다. 그래서 그중 하나 위에 올린 마운트가 나머지 target 과 그 컨테이너에 모두 전파된다.
+  - 리뷰 반영 실기에서 읽기 전용 파드와 쓰기 파드가 둘 다 두 층을 받았다. 맨 위가 쓰기 층이라 **읽기 전용 파드가 쓸 수 있었다.**
+  - 그래서 그룹마다 한 번만 올리고, 나머지 target 이 살아났는지 확인한다.
+  - 그룹은 각 target 맨 위 마운트의 `shared:N`(mountinfo)으로 가린다. 한 그룹 위에 올린 마운트는 그 slave 그룹(`master:N`)에도 전파된다. 그래서 mountinfo 전체의 master→slave 관계를 따라 닿는 범위(전이적, 타깃이 아닌 마운트 경유 포함)를 구하고, 그 안에 반대 모드 target 이 있으면 거부한다. 전파는 slave 에서 master 로, 형제 slave 그룹 사이로는 가지 않으므로 그쪽은 각자 다시 bind 한다. mountinfo 를 못 읽거나, 빠졌거나 `shared` 가 없는 target 이 있으면 볼륨 전체를 한 그룹으로 본다(모르면 전파된다고 본다).
+  - 닿는 범위 안에 읽기 전용과 쓰기 target 이 섞여 있으면 다시 bind 하지 않고 `RemountRefused` 를 남긴다. 한 번의 마운트로는 두 쪽 모두에 맞출 수 없다.
+    살아 있는 target 도 센다. 검사 도중 dfuse 가 죽으면 읽기 전용 target 은 살아 있다고 보였어도 같은 그룹이라 쓰기 층을 받는다.
+  - 서로 다른 그룹은 각자의 모드로 따로 다시 bind 한다.
+- **읽기 전용 target 은 처음부터 읽기 전용인 마운트를 올린다.** `bind,ro` 는 bind 한 뒤 읽기 전용으로 remount 한다. 그런데 bind 는 쓰기 가능한 상태로 전파되고, remount 플래그는 복사본에 전파되지 않는다.
+  그래서 플러그인 컨테이너 자기 네임스페이스의 private 경로에 `bind,ro` 를 먼저 만들고, 그 마운트를 target 에 bind 한다. bind 는 읽기 전용 플래그를 복사한다.
+- **복구는 마운트 파드를 새로 만들거나 바꾸지 않는다.** 플러그인 시작 때의 복구(`recoverOne`)도 pod 모드에서는 같은 `Recover` 를 쓴다. 마운트 파드를 만드는 것은 이 노드에 배정된 파드의 요청(NodeStage, 또는 staged 상태에서 마운트 파드가 없을 때의 NodePublish)뿐이다. kubelet 은 이 노드에 배정된 파드에만 그 요청을 보내므로, 비우는 중인 노드에 마운트를 되살리지 않는다. 사라진 마운트 파드는 drain 이나 운영자가 지운 것이다. 다시 만들면 비우는 중인 노드에 마운트가 되살아난다.
+
+**레인 B 실기.** 서버는 exaci5-2a(1 rank, NVMe), 클라이언트는 exaci5-2b 다. 노드 agent 를 쓰고 `drainWait` 는 2분으로 두었다.
+PVC 는 `remountOnRecover` 를 켠 것과 끈 것 두 개다. 앱 파드는 0.5초마다 새로 열어 덧붙이고, SIGTERM 을 받으면 10초 동안 1초마다 쓴다.
+
+| 시험 | 결과 |
+|---|---|
+| 마운트 파드 안의 dfuse 를 `kill -9`(remount 켬, 앱 HostToContainer) | 스크립트가 dfuse 를 다시 띄우고 플러그인이 다시 bind 했다. **쓰기가 약 9초 뒤 회복**(실패 17회), `Remounted` Event |
+| 같은 조작(remount 끔) | 계속 ENOTCONN. `MountLost` Event 한 번, 앱 파드는 그대로 |
+| 앱 파드와 마운트 파드를 같은 순간에 삭제(drain 의 동시 퇴출 재현) | **두 앱 모두 종료 중 10초 쓰기 10/10 성공.** 마운트 파드는 앱이 끝난 뒤 내려갔다(삭제 뒤 13초에 모두 사라짐) |
+| 앱이 쓰는 중에 마운트 파드만 삭제 | preStop 이 2분 기다린 뒤 종료, 141초 만에 사라짐(유예 150초). 그동안 쓰기 오류 0 |
+| 정상 unstage(앱 파드 삭제) | preStop 대기 없이 10초 안에 마운트 파드 종료 |
+| 쓰는 중에 노드 플러그인 `rollout restart`(1단계 회귀) | 쓰기 오류 0, 마운트 파드 그대로 |
+
+**실제 `kubectl drain` (2026-12-01).** 앱은 Deployment 둘(remount 켬·끔)이고, `drain exaci5-2b --ignore-daemonsets --delete-emptydir-data` 를 `--force` 없이 돌렸다.
+- drain 이 12초 만에 끝났다. 앱 두 개와 마운트 파드 두 개가 함께 퇴출됐다.
+- 두 앱 모두 **종료 중 10초 쓰기 10/10 성공**이다. 마운트 파드는 앱이 끝난 뒤 종료됐다.
+- 노드에 FUSE 마운트·상태 파일이 남지 않았다.
+- uncordon 뒤 앱과 마운트 파드가 다시 떴고, 종료 중에 쓴 마지막 기록이 볼륨에 남아 있었다.
+- 볼륨 삭제는 35초 만에 끝났다. dfuse 를 강제로 죽이지 않았으므로 `DER_BUSY` 가 없었다.
+- 클러스터 오토스케일러는 확인하지 않았다(미결 3 의 남은 부분).
+
+**리뷰 반영본 읽기 전용 실기 (d039c65).** 한 PVC 를 파드 둘이 HostToContainer 로 쓰고 dfuse 를 `kill -9` 했다.
+
+| 파드 구성 | 결과 |
+|---|---|
+| 쓰기 + 읽기 전용 | 다시 bind 하지 않음, `RemountRefused` 두 건, 두 파드 모두 ENOTCONN 유지 |
+| 읽기 전용 둘 | 둘 다 회복, 쓰기는 `Read-only file system`, 읽기 정상, 파드마다 층 하나 추가 |
+| 쓰기 둘 | 둘 다 회복, 쓰기·읽기 정상, 파드마다 층 하나 추가 |
+
+peer group 기준 재실기(d742e57)도 세 경우 모두 같았다. 플러그인 컨테이너의 mountinfo 에서 두 파드의 target 은 모두 `shared:535` 였고(staging 은 `shared:536`),
+그래서 쓰기 + 읽기 전용은 실제 그룹 비교로 거부됐다.
+- **볼륨 삭제가 `DER_BUSY` 로 걸렸다.** `kill -9` 로 죽인 dfuse 와, 상한을 넘겨 신호로 끝난 dfuse 가 컨테이너 핸들을 연 채 사라졌기 때문이다(부록 B-2 와 같은 성질).
+  `dmg pool evict` 뒤 두 컨테이너가 바로 파기됐다. dfuse 가 비정상 종료한 볼륨을 지울 때의 운영 절차로 README 에 적는다.

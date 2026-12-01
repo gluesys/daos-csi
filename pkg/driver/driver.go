@@ -29,6 +29,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -96,6 +97,18 @@ type Driver struct {
 	// retried in the background this many times, this far apart.
 	recoveryRetries  int
 	recoveryInterval time.Duration
+	// per-volume locks: stage, publish, unpublish, unstage and repair of one
+	// volume do not interleave (health.go)
+	volMu    sync.Mutex
+	volLocks map[string]*sync.Mutex
+	// repairInterval is how often published targets are checked (health.go)
+	repairInterval time.Duration
+	healthMu       sync.Mutex
+	reported       map[string]bool
+	repairing      map[string]bool
+	// roDir holds the private read-only binds a remount of a read-only target
+	// goes through (health.go bindOver); in this process's mount namespace
+	roDir string
 }
 
 // New validates the config and returns a Driver.
@@ -127,7 +140,7 @@ func New(cfg Config) (*Driver, error) {
 		cfg.KubeletDir = "/var/lib/kubelet"
 	}
 	return &Driver{cfg: cfg, stat: os.Stat, chown: os.Chown, chmod: os.Chmod, getxattr: getXattr, setxattr: setXattr, mountinfo: "/proc/self/mountinfo",
-		recoveryRetries: 10, recoveryInterval: 30 * time.Second}, nil
+		recoveryRetries: 10, recoveryInterval: 30 * time.Second, roDir: filepath.Join(os.TempDir(), "daos-csi-ro")}, nil
 }
 
 // Run serves until ctx is cancelled.
@@ -158,6 +171,7 @@ func (d *Driver) Run(ctx context.Context) error {
 			klog.ErrorS(err, "mount recovery")
 		}
 		csi.RegisterNodeServer(d.srv, d)
+		go d.repairLoop(ctx)
 	}
 	go func() {
 		<-ctx.Done()

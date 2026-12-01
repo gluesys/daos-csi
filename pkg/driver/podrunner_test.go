@@ -52,7 +52,8 @@ func newTestPodRunner(mounts *fakeMounts, args ...string) (*PodRunner, *fake.Cli
 // restarted is the runner a new plugin process builds: same settings, no memory.
 func restarted(r *PodRunner) *PodRunner {
 	return &PodRunner{Client: r.Client, Namespace: r.Namespace, NodeName: r.NodeName, Image: r.Image, StagingDir: r.StagingDir,
-		AgentDir: r.AgentDir, Args: r.Args, Memory: r.Memory, PriorityClassName: r.PriorityClassName, Mounter: r.Mounter, Timeout: r.Timeout, stat: r.stat}
+		AgentDir: r.AgentDir, Args: r.Args, Memory: r.Memory, PriorityClassName: r.PriorityClassName, Mounter: r.Mounter, Timeout: r.Timeout, stat: r.stat,
+		KubeletDir: r.KubeletDir, DrainWait: r.DrainWait}
 }
 
 func countActions(cs *fake.Clientset, verb string) int {
@@ -738,5 +739,41 @@ func TestMountScriptSignalsDfuseThatOutlivesItsUnmount(t *testing.T) {
 	dir := runMountScript(t, "leaves dfuse")
 	if _, err := os.Stat(filepath.Join(dir, "killed")); err != nil {
 		t.Fatal("dfuse was left running after the wait")
+	}
+}
+
+// A drain removed the mount pod and the plugin restarted before the volume was
+// unstaged: startup recovery must not make the pod again on that node.
+func TestRecoveryInPodModeDoesNotRecreateAGonePod(t *testing.T) {
+	ctx := context.Background()
+	mounts := newFakeMounts()
+	r, cs := newTestPodRunner(mounts)
+	stagingDir := t.TempDir()
+	r.StagingDir = stagingDir
+	d, err := New(Config{Endpoint: "unix:///tmp/x.sock", NodeID: "node-a", Containers: newFakeCRs(), Namespace: "n", Mounter: mounts, Fuse: r,
+		StagingDir: stagingDir, KubeletDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.mountinfo = filepath.Join(t.TempDir(), "none")
+	d.recoveryRetries = 0
+	staging := filepath.Join(t.TempDir(), "staging")
+	vc := map[string]string{ctxPool: "kv", ctxContainer: "pvc-1", ctxPoolUUID: "pu", ctxContUUID: "cu"}
+	mnt := d.stagePath("pvc-1")
+	mounts.mounts[mnt] = "dfuse"
+	if _, err := d.NodeStageVolume(ctx, &csi.NodeStageVolumeRequest{VolumeId: "pvc-1", StagingTargetPath: staging, VolumeCapability: rwx(), VolumeContext: vc}); err != nil {
+		t.Fatal(err)
+	}
+	// the drain: the pod and its dfuse are gone, the state file stays
+	if err := cs.CoreV1().Pods("daos-system").Delete(ctx, r.PodName(mnt), metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	delete(mounts.mounts, mnt)
+	creates := countActions(cs, "create")
+	d2 := restartedDriver(d, r)
+	d2.recoveryRetries = 0
+	_ = d2.recoverMounts(ctx)
+	if countActions(cs, "create") != creates {
+		t.Fatal("startup recovery must not create the gone mount pod")
 	}
 }

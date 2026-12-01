@@ -54,6 +54,13 @@ const (
 	defaultPodWait   = 90 * time.Second
 	defaultPodMemory = "256Mi"
 	defaultAPIWait   = 15 * time.Second
+	// defaultDrainWait bounds how long a mount pod being deleted waits for the
+	// pods using its mount to let go of it (preStop, ADR-csi-002 §5). It stays
+	// well under the cluster autoscaler's 10 minute graceful termination cap.
+	defaultDrainWait = 5 * time.Minute
+	// stopGrace is what the mount script needs after preStop: DFUSE_STOP_WAIT
+	// (20 s) plus margin.
+	stopGrace = 30 * time.Second
 	// perEQMemory is what one more dfuse event queue costs (ADR-csi-002 appendix A-2:
 	// 30~40 MiB each over ofi+tcp, rounded up).
 	perEQMemory = 40 << 20
@@ -99,6 +106,38 @@ while :; do
 done
 `
 
+// drainScript is the mount pod's preStop hook. kubectl drain evicts application
+// pods and mount pods at the same time; a mount pod that stops first takes the
+// mount from under applications still writing as they shut down. So the hook
+// waits while any pod under kubelet's pods directory still has a bind of this
+// mount: same device number in mountinfo(5), with its \040 escapes decoded,
+// which the pod sees through its read-only HostToContainer view of kubelet's
+// directory. It gives up after $3
+// seconds; the pod's grace period is that plus what the stop needs. On a
+// normal unstage every bind is gone already and it returns at once. $1 is the
+// mountpoint, $2 kubelet's pods directory with a trailing slash.
+const drainScript = `mp="$1"; pods="$2"; wait="$3"; mi="${MOUNTINFO:-/proc/self/mountinfo}"
+dev=
+unesc() { case "$1" in *\\*) printf '%b' "$1" ;; *) printf '%s' "$1" ;; esac; }
+while read -r _ _ d _ at _; do [ "$(unesc "$at")" = "$mp" ] && dev="$d"; done < "$mi"
+[ -n "$dev" ] || exit 0
+end=$(( $(date +%s) + wait ))
+while :; do
+  bound=
+  while read -r _ _ d _ at _; do
+    [ "$d" = "$dev" ] || continue
+    at=$(unesc "$at")
+    case "$at" in "$pods"*) bound="$at" ;; esac
+  done < "$mi"
+  [ -n "$bound" ] || exit 0
+  if [ "$(date +%s)" -ge "$end" ]; then
+    echo "$mp is still bound at $bound after ${wait}s; stopping anyway" >&2
+    exit 0
+  fi
+  sleep 1
+done
+`
+
 // PodRunner runs each volume's dfuse in its own pod on this node (ADR-csi-002), so
 // a restart or upgrade of the node plugin leaves the mounts -- and the files
 // workloads hold open on them -- alone. The pod shares StagingDir with the host
@@ -121,6 +160,12 @@ type PodRunner struct {
 	PullSecrets       []string
 	Mounter           Mounter
 	Timeout           time.Duration // how long Start waits for the mount; 0 = 90s
+	// KubeletDir is kubelet's root on the host. The mount pod sees it read-only
+	// so its preStop hook can tell whether pods still use the mount; "" =
+	// /var/lib/kubelet.
+	KubeletDir string
+	// DrainWait bounds the preStop wait; 0 = 5 minutes.
+	DrainWait time.Duration
 	// APITimeout bounds each API call made without a caller deadline (Running,
 	// recovery's listing); 0 = 15s. A stuck API server must not keep the plugin
 	// from serving or a publish handler waiting forever.
@@ -406,6 +451,58 @@ func (r *PodRunner) removeDirWhenGone(name, mountpoint string) {
 	}
 }
 
+// VolumeEvent leaves an Event on the volume's mount pod: the node plugin may
+// only write in its own namespace (ADR-csi-002 §3), and the mount pod is the
+// object an operator looks at for one volume's dfuse.
+func (r *PodRunner) VolumeEvent(ctx context.Context, mountpoint, reason, message string, warning bool) error {
+	ctx, cancel := r.apiContext(ctx)
+	defer cancel()
+	name := r.PodName(mountpoint)
+	ref := corev1.ObjectReference{APIVersion: "v1", Kind: "Pod", Namespace: r.Namespace, Name: name}
+	if p, err := r.Client.CoreV1().Pods(r.Namespace).Get(ctx, name, metav1.GetOptions{}); err == nil {
+		ref.UID = p.UID
+	}
+	typ := corev1.EventTypeNormal
+	if warning {
+		typ = corev1.EventTypeWarning
+	}
+	now := metav1.Now()
+	ev := &corev1.Event{
+		ObjectMeta:     metav1.ObjectMeta{GenerateName: name + ".", Namespace: r.Namespace},
+		InvolvedObject: ref, Reason: reason, Message: message, Type: typ,
+		FirstTimestamp: now, LastTimestamp: now, Count: 1,
+		Source:              corev1.EventSource{Component: "daos-csi-node", Host: r.NodeName},
+		ReportingController: "daos-csi-node", ReportingInstance: r.NodeName,
+	}
+	_, err := r.Client.CoreV1().Events(r.Namespace).Create(ctx, ev, metav1.CreateOptions{})
+	return err
+}
+
+// Recover waits for the mount pod of mountpoint to bring its dfuse back. It
+// never creates or replaces the pod: the repair must not undo a drain or an
+// operator who deleted it.
+func (r *PodRunner) Recover(ctx context.Context, _ FuseSource, mountpoint string) error {
+	l := r.lockFor(mountpoint)
+	l.Lock()
+	defer l.Unlock()
+	name := r.PodName(mountpoint)
+	actx, cancel := r.apiContext(ctx)
+	p, err := r.Client.CoreV1().Pods(r.Namespace).Get(actx, name, metav1.GetOptions{})
+	cancel()
+	switch {
+	case apierrors.IsNotFound(err):
+		return fmt.Errorf("mount pod %s is gone; the repair does not create one (a pod that asks for the volume does)", name)
+	case err != nil:
+		return fmt.Errorf("get mount pod %s: %w", name, err)
+	case p.DeletionTimestamp != nil || p.Status.Phase == corev1.PodFailed || p.Status.Phase == corev1.PodSucceeded:
+		return fmt.Errorf("mount pod %s is stopping or ended (%s); the repair does not replace it", name, p.Status.Phase)
+	}
+	if r.mounted(mountpoint) {
+		return nil
+	}
+	return r.waitMounted(ctx, name, mountpoint)
+}
+
 // apiContext bounds one API call by APITimeout unless the caller's deadline is sooner.
 func (r *PodRunner) apiContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	wait := r.APITimeout
@@ -485,7 +582,16 @@ func (r *PodRunner) podSpec(name string, src FuseSource, mountpoint string, owne
 		args = append(args, "--snap-epoch", src.SnapEpoch)
 	}
 	args = append(args, r.Args...)
-	bidir, hostDir, dir := corev1.MountPropagationBidirectional, corev1.HostPathDirectoryOrCreate, corev1.HostPathDirectory
+	bidir, toCtr := corev1.MountPropagationBidirectional, corev1.MountPropagationHostToContainer
+	hostDir, dir := corev1.HostPathDirectoryOrCreate, corev1.HostPathDirectory
+	kubelet := strings.TrimSuffix(r.KubeletDir, "/")
+	if kubelet == "" {
+		kubelet = "/var/lib/kubelet"
+	}
+	drain := r.DrainWait
+	if drain <= 0 {
+		drain = defaultDrainWait
+	}
 	var secrets []corev1.LocalObjectReference
 	for _, s := range r.PullSecrets {
 		secrets = append(secrets, corev1.LocalObjectReference{Name: s})
@@ -505,8 +611,9 @@ func (r *PodRunner) podSpec(name string, src FuseSource, mountpoint string, owne
 			PriorityClassName: r.PriorityClassName,
 			ImagePullSecrets:  secrets,
 			// stay on the node whatever its taints: the mount serves pods already running there
-			Tolerations:                   []corev1.Toleration{{Operator: corev1.TolerationOpExists}},
-			TerminationGracePeriodSeconds: ptr.To(int64(30)),
+			Tolerations: []corev1.Toleration{{Operator: corev1.TolerationOpExists}},
+			// preStop may wait the whole drain wait; the stop needs its own time after it
+			TerminationGracePeriodSeconds: ptr.To(int64((drain + stopGrace) / time.Second)),
 			EnableServiceLinks:            ptr.To(false),
 			AutomountServiceAccountToken:  ptr.To(false),
 			Containers: []corev1.Container{{
@@ -514,6 +621,9 @@ func (r *PodRunner) podSpec(name string, src FuseSource, mountpoint string, owne
 				Image:   r.Image,
 				Command: append([]string{"/bin/sh", "-c", mountScript, "dfuse-mount", mountpoint}, args...),
 				Env:     []corev1.EnvVar{{Name: "DAOS_AGENT_DRPC_DIR", Value: agentDirInPod}},
+				Lifecycle: &corev1.Lifecycle{PreStop: &corev1.LifecycleHandler{Exec: &corev1.ExecAction{
+					Command: []string{"/bin/sh", "-c", drainScript, "dfuse-drain", mountpoint, kubelet + "/pods/", fmt.Sprint(int64(drain / time.Second))},
+				}}},
 				// Bidirectional propagation and /dev/fuse need it
 				SecurityContext: &corev1.SecurityContext{Privileged: ptr.To(true)},
 				Resources: corev1.ResourceRequirements{
@@ -526,12 +636,15 @@ func (r *PodRunner) podSpec(name string, src FuseSource, mountpoint string, owne
 					{Name: "staging", MountPath: r.StagingDir, MountPropagation: &bidir},
 					{Name: "agent", MountPath: agentDirInPod},
 					{Name: "dev", MountPath: "/dev"},
+					// only to see which pods still bind the mount (preStop)
+					{Name: "kubelet", MountPath: kubelet, ReadOnly: true, MountPropagation: &toCtr},
 				},
 			}},
 			Volumes: []corev1.Volume{
 				{Name: "staging", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: r.StagingDir, Type: &hostDir}}},
 				{Name: "agent", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: r.AgentDir, Type: &dir}}},
 				{Name: "dev", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/dev", Type: &dir}}},
+				{Name: "kubelet", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: kubelet, Type: &dir}}},
 			},
 		},
 	}, nil
