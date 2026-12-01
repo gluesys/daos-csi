@@ -842,3 +842,76 @@ func TestMountPodLetsTheAutoscalerScaleDownItsNode(t *testing.T) {
 		t.Fatalf("BlockScaleDown pod carries %s = %q", AnnSafeToEvict, v)
 	}
 }
+
+// A mount pod made before stage 2 has no preStop drain wait: marking it safe to evict
+// would let the autoscaler stop dfuse under applications still shutting down, so
+// adoption leaves it unmarked (and does not replace it).
+func TestMountPodWithoutDrainWaitIsNotMarkedSafeToEvict(t *testing.T) {
+	ctx := context.Background()
+	src := FuseSource{Pool: "pu", Container: "cu"}
+	mp := "/var/lib/daos-csi/mounts/pvc-1"
+	mounts := newFakeMounts()
+	mounts.mounts[mp] = "dfuse"
+	r, cs := newTestPodRunner(mounts)
+	old, err := r.podSpec(r.PodName(mp), src, mp, "node-a-uid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.Spec.Containers[0].Lifecycle = nil // as the stage 1 build made it
+	delete(old.Annotations, AnnSafeToEvict)
+	old.Status.Phase = corev1.PodRunning
+	if _, err := cs.CoreV1().Pods("daos-system").Create(ctx, old, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	cs.ClearActions()
+	if err := restarted(r).Recover(ctx, src, mp); err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted(r).Start(ctx, src, mp); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := cs.CoreV1().Pods("daos-system").Get(ctx, r.PodName(mp), metav1.GetOptions{})
+	if v, ok := p.Annotations[AnnSafeToEvict]; ok {
+		t.Fatalf("a pod without the drain wait was marked %s=%q", AnnSafeToEvict, v)
+	}
+	if c, d, pa := countActions(cs, "create"), countActions(cs, "delete"), countActions(cs, "patch"); c+d+pa != 0 {
+		t.Fatalf("adoption changed the pod: creates=%d deletes=%d patches=%d", c, d, pa)
+	}
+}
+
+// A failed annotation patch fails the recovery, so Driver.retryRecovery tries it
+// again without a new stage or restart; the retry fixes the pod in place.
+func TestRecoveryRetriesAFailedAnnotationPatch(t *testing.T) {
+	ctx := context.Background()
+	src := FuseSource{Pool: "pu", Container: "cu"}
+	mp := "/var/lib/daos-csi/mounts/pvc-1"
+	mounts := newFakeMounts()
+	mounts.mounts[mp] = "dfuse"
+	r, cs := newTestPodRunner(mounts)
+	if err := r.Start(ctx, src, mp); err != nil { // marked
+		t.Fatal(err)
+	}
+	failed := false
+	cs.PrependReactor("patch", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if !failed {
+			failed = true
+			return true, nil, fmt.Errorf("apiserver unavailable")
+		}
+		return false, nil, nil
+	})
+	off := restarted(r)
+	off.BlockScaleDown = true
+	if err := off.Recover(ctx, src, mp); err == nil || !strings.Contains(err.Error(), AnnSafeToEvict) {
+		t.Fatalf("a failed patch must fail the recovery so it is retried, got %v", err)
+	}
+	if err := off.Recover(ctx, src, mp); err != nil { // what retryRecovery does next
+		t.Fatal(err)
+	}
+	p, _ := cs.CoreV1().Pods("daos-system").Get(ctx, r.PodName(mp), metav1.GetOptions{})
+	if v, ok := p.Annotations[AnnSafeToEvict]; ok {
+		t.Fatalf("retry left %s=%q", AnnSafeToEvict, v)
+	}
+	if c, d := countActions(cs, "create"), countActions(cs, "delete"); c != 1 || d != 0 {
+		t.Fatalf("the pod must not be replaced: creates=%d deletes=%d", c, d)
+	}
+}

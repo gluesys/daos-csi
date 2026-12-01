@@ -253,7 +253,10 @@ func (r *PodRunner) Start(ctx context.Context, src FuseSource, mountpoint string
 		}
 		klog.InfoS("created mount pod", "pod", name, "source", src.String(), "mountpoint", mountpoint)
 	} else {
-		r.syncSafeToEvict(ctx, pod)
+		if err := r.syncSafeToEvict(ctx, pod); err != nil {
+			// not worth failing a stage over; startup recovery retries it
+			klog.ErrorS(err, "mount pod autoscaler annotation", "pod", name)
+		}
 		if r.mounted(mountpoint) {
 			return nil // adopt: a plugin restart finds its mounts still serving
 		}
@@ -271,11 +274,13 @@ func (r *PodRunner) extraAnnotations(ann map[string]string) map[string]string {
 
 // syncSafeToEvict brings an adopted pod's AnnSafeToEvict in line with this plugin's
 // setting: pods an earlier build made have none, and the setting may have changed.
-// Best effort; the mount does not depend on it.
-func (r *PodRunner) syncSafeToEvict(ctx context.Context, p *corev1.Pod) {
-	want := !r.BlockScaleDown
+// A pod without the preStop drain wait (made before mount pod stage 2) does not get
+// it: the autoscaler would stop its dfuse under applications still shutting down.
+// Such a pod keeps its node until the volume is staged again (ADR-csi-002 §5 drain).
+func (r *PodRunner) syncSafeToEvict(ctx context.Context, p *corev1.Pod) error {
+	want := !r.BlockScaleDown && hasDrainWait(p)
 	if (p.Annotations[AnnSafeToEvict] == "true") == want {
-		return
+		return nil
 	}
 	val := "null"
 	if want {
@@ -285,8 +290,19 @@ func (r *PodRunner) syncSafeToEvict(ctx context.Context, p *corev1.Pod) {
 	actx, cancel := r.apiContext(ctx)
 	defer cancel()
 	if _, err := r.Client.CoreV1().Pods(r.Namespace).Patch(actx, p.Name, types.MergePatchType, []byte(patch), metav1.PatchOptions{}); err != nil {
-		klog.ErrorS(err, "set the autoscaler annotation on mount pod", "pod", p.Name, "safeToEvict", want)
+		return fmt.Errorf("set %s=%t on mount pod %s: %w", AnnSafeToEvict, want, p.Name, err)
 	}
+	return nil
+}
+
+// hasDrainWait: the pod's dfuse container waits in preStop for the pods using the mount.
+func hasDrainWait(p *corev1.Pod) bool {
+	for _, c := range p.Spec.Containers {
+		if c.Name == "dfuse" && c.Lifecycle != nil && c.Lifecycle.PreStop != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // reusable: the pod serves this source and can still come up.
@@ -536,11 +552,14 @@ func (r *PodRunner) Recover(ctx context.Context, _ FuseSource, mountpoint string
 	case p.DeletionTimestamp != nil || p.Status.Phase == corev1.PodFailed || p.Status.Phase == corev1.PodSucceeded:
 		return fmt.Errorf("mount pod %s is stopping or ended (%s); the repair does not replace it", name, p.Status.Phase)
 	}
-	r.syncSafeToEvict(ctx, p)
-	if r.mounted(mountpoint) {
-		return nil
+	// a failed patch fails the recovery, which retries it (Driver.retryRecovery)
+	annErr := r.syncSafeToEvict(ctx, p)
+	if !r.mounted(mountpoint) {
+		if err := r.waitMounted(ctx, name, mountpoint); err != nil {
+			return err
+		}
 	}
-	return r.waitMounted(ctx, name, mountpoint)
+	return annErr
 }
 
 // apiContext bounds one API call by APITimeout unless the caller's deadline is sooner.
