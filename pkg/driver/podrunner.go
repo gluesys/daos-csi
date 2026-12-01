@@ -552,14 +552,32 @@ func (r *PodRunner) Recover(ctx context.Context, _ FuseSource, mountpoint string
 	case p.DeletionTimestamp != nil || p.Status.Phase == corev1.PodFailed || p.Status.Phase == corev1.PodSucceeded:
 		return fmt.Errorf("mount pod %s is stopping or ended (%s); the repair does not replace it", name, p.Status.Phase)
 	}
-	// a failed patch fails the recovery, which retries it (Driver.retryRecovery)
-	annErr := r.syncSafeToEvict(ctx, p)
-	if !r.mounted(mountpoint) {
-		if err := r.waitMounted(ctx, name, mountpoint); err != nil {
-			return err
-		}
+	// the repair loop calls this too: the annotation must not stand between a dfuse
+	// that is back and its rebind. Startup recovery retries it (SyncAutoscalerMark).
+	if err := r.syncSafeToEvict(ctx, p); err != nil {
+		klog.ErrorS(err, "mount pod autoscaler annotation", "pod", name)
 	}
-	return annErr
+	if r.mounted(mountpoint) {
+		return nil
+	}
+	return r.waitMounted(ctx, name, mountpoint)
+}
+
+// SyncAutoscalerMark brings the mount pod's AnnSafeToEvict in line with the
+// setting and says when it could not. Startup recovery calls it after the mount
+// is back, so a failure is retried with the recovery (Driver.retryRecovery).
+func (r *PodRunner) SyncAutoscalerMark(ctx context.Context, mountpoint string) error {
+	name := r.PodName(mountpoint)
+	actx, cancel := r.apiContext(ctx)
+	p, err := r.Client.CoreV1().Pods(r.Namespace).Get(actx, name, metav1.GetOptions{})
+	cancel()
+	switch {
+	case apierrors.IsNotFound(err):
+		return nil
+	case err != nil:
+		return fmt.Errorf("get mount pod %s: %w", name, err)
+	}
+	return r.syncSafeToEvict(ctx, p)
 }
 
 // apiContext bounds one API call by APITimeout unless the caller's deadline is sooner.

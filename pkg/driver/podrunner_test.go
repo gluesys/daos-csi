@@ -26,6 +26,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -879,39 +880,65 @@ func TestMountPodWithoutDrainWaitIsNotMarkedSafeToEvict(t *testing.T) {
 	}
 }
 
-// A failed annotation patch fails the recovery, so Driver.retryRecovery tries it
-// again without a new stage or restart; the retry fixes the pod in place.
+// A failed annotation patch fails startup recovery, so retryRecovery tries it again
+// without a new stage or restart and fixes the pod in place. Recover itself (which
+// the repair loop uses too) does not fail over it: a dfuse that is back must still
+// be bound again.
 func TestRecoveryRetriesAFailedAnnotationPatch(t *testing.T) {
 	ctx := context.Background()
-	src := FuseSource{Pool: "pu", Container: "cu"}
-	mp := "/var/lib/daos-csi/mounts/pvc-1"
 	mounts := newFakeMounts()
-	mounts.mounts[mp] = "dfuse"
 	r, cs := newTestPodRunner(mounts)
-	if err := r.Start(ctx, src, mp); err != nil { // marked
+	stagingDir := t.TempDir()
+	r.StagingDir = stagingDir
+	d, err := New(Config{Endpoint: "unix:///tmp/x.sock", NodeID: "node-a", Containers: newFakeCRs(), Namespace: "n", Mounter: mounts, Fuse: r,
+		StagingDir: stagingDir, KubeletDir: t.TempDir()})
+	if err != nil {
 		t.Fatal(err)
 	}
-	failed := false
+	d.mountinfo = filepath.Join(t.TempDir(), "none")
+	staging := filepath.Join(t.TempDir(), "staging")
+	vc := map[string]string{ctxPool: "kv", ctxContainer: "pvc-1", ctxPoolUUID: "pu", ctxContUUID: "cu"}
+	mnt := d.stagePath("pvc-1")
+	mounts.mounts[mnt] = "dfuse"
+	if _, err := d.NodeStageVolume(ctx, &csi.NodeStageVolumeRequest{VolumeId: "pvc-1", StagingTargetPath: staging, VolumeCapability: rwx(), VolumeContext: vc}); err != nil {
+		t.Fatal(err)
+	}
+	marked := func() bool {
+		p, _ := cs.CoreV1().Pods("daos-system").Get(ctx, r.PodName(mnt), metav1.GetOptions{})
+		return p.Annotations[AnnSafeToEvict] == "true"
+	}
+	if !marked() {
+		t.Fatal("staged mount pod is not marked")
+	}
+	// the direct Recover below, then startup recovery's Recover and its SyncAutoscalerMark;
+	// after that the API is back
+	var fails int32 = 3
 	cs.PrependReactor("patch", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
-		if !failed {
-			failed = true
+		if atomic.AddInt32(&fails, -1) >= 0 {
 			return true, nil, fmt.Errorf("apiserver unavailable")
 		}
 		return false, nil, nil
 	})
 	off := restarted(r)
 	off.BlockScaleDown = true
-	if err := off.Recover(ctx, src, mp); err == nil || !strings.Contains(err.Error(), AnnSafeToEvict) {
-		t.Fatalf("a failed patch must fail the recovery so it is retried, got %v", err)
+	src := FuseSource{Pool: "pu", Container: "cu"}
+	if err := off.Recover(ctx, src, mnt); err != nil {
+		t.Fatalf("Recover must not fail over the annotation (the repair rebinds after it): %v", err)
 	}
-	if err := off.Recover(ctx, src, mp); err != nil { // what retryRecovery does next
-		t.Fatal(err)
+	d2 := restartedDriver(d, off)
+	d2.cfg.Fuse.(*PodRunner).BlockScaleDown = true
+	d2.recoveryRetries, d2.recoveryInterval = 3, 10*time.Millisecond
+	if err := d2.recoverMounts(ctx); err == nil || !strings.Contains(err.Error(), AnnSafeToEvict) {
+		t.Fatalf("startup recovery must report the failed patch, got %v", err)
 	}
-	p, _ := cs.CoreV1().Pods("daos-system").Get(ctx, r.PodName(mp), metav1.GetOptions{})
-	if v, ok := p.Annotations[AnnSafeToEvict]; ok {
-		t.Fatalf("retry left %s=%q", AnnSafeToEvict, v)
+	deadline := time.Now().Add(5 * time.Second)
+	for marked() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
 	}
-	if c, d := countActions(cs, "create"), countActions(cs, "delete"); c != 1 || d != 0 {
-		t.Fatalf("the pod must not be replaced: creates=%d deletes=%d", c, d)
+	if marked() {
+		t.Fatal("retryRecovery did not remove the annotation")
+	}
+	if c, del := countActions(cs, "create"), countActions(cs, "delete"); c != 1 || del != 0 {
+		t.Fatalf("the pod must not be replaced: creates=%d deletes=%d", c, del)
 	}
 }

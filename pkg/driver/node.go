@@ -424,7 +424,19 @@ func (d *Driver) recoverOne(ctx context.Context, s *volumeState) error {
 		return err
 	}
 	klog.InfoS("recovered dfuse mount", "volume", s.VolumeID, "pool", s.Pool, "container", s.Container)
+	// after the mount: a failure here makes retryRecovery come back for it
+	if m, ok := d.cfg.Fuse.(autoscalerMarker); ok {
+		if err := m.SyncAutoscalerMark(ctx, s.Mount); err != nil {
+			return fmt.Errorf("mount is back, but %w", err)
+		}
+	}
 	return nil
+}
+
+// autoscalerMarker is the part of PodRunner that keeps the mount pod's
+// cluster-autoscaler annotation in line with the setting (ADR-csi-002 appendix D).
+type autoscalerMarker interface {
+	SyncAutoscalerMark(ctx context.Context, mountpoint string) error
 }
 
 // retryRecovery keeps trying the mounts that did not come back at startup.
