@@ -880,10 +880,10 @@ func TestMountPodWithoutDrainWaitIsNotMarkedSafeToEvict(t *testing.T) {
 	}
 }
 
-// A failed annotation patch fails startup recovery, so retryRecovery tries it again
-// without a new stage or restart and fixes the pod in place. Recover itself (which
-// the repair loop uses too) does not fail over it: a dfuse that is back must still
-// be bound again.
+// A failed annotation patch does not fail startup recovery (gRPC waits for it), but
+// the background markAutoscaler tries again without a new stage or restart and fixes
+// the pod in place. Recover itself (which the repair loop uses too) does not fail
+// over it either: a dfuse that is back must still be bound again.
 func TestRecoveryRetriesAFailedAnnotationPatch(t *testing.T) {
 	ctx := context.Background()
 	mounts := newFakeMounts()
@@ -910,8 +910,8 @@ func TestRecoveryRetriesAFailedAnnotationPatch(t *testing.T) {
 	if !marked() {
 		t.Fatal("staged mount pod is not marked")
 	}
-	// the direct Recover below, then startup recovery's Recover and its SyncAutoscalerMark;
-	// after that the API is back
+	// the direct Recover below, then startup recovery's Recover and the first
+	// markAutoscaler pass; after that the API is back
 	var fails int32 = 3
 	cs.PrependReactor("patch", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
 		if atomic.AddInt32(&fails, -1) >= 0 {
@@ -928,17 +928,20 @@ func TestRecoveryRetriesAFailedAnnotationPatch(t *testing.T) {
 	d2 := restartedDriver(d, off)
 	d2.cfg.Fuse.(*PodRunner).BlockScaleDown = true
 	d2.recoveryRetries, d2.recoveryInterval = 3, 10*time.Millisecond
-	if err := d2.recoverMounts(ctx); err == nil || !strings.Contains(err.Error(), AnnSafeToEvict) {
-		t.Fatalf("startup recovery must report the failed patch, got %v", err)
+	if err := d2.recoverMounts(ctx); err != nil {
+		t.Fatalf("a failed patch must not fail startup recovery: %v", err)
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for marked() && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	if marked() {
-		t.Fatal("retryRecovery did not remove the annotation")
+		t.Fatal("markAutoscaler did not remove the annotation")
 	}
 	if c, del := countActions(cs, "create"), countActions(cs, "delete"); c != 1 || del != 0 {
 		t.Fatalf("the pod must not be replaced: creates=%d deletes=%d", c, del)
+	}
+	if left := atomic.LoadInt32(&fails); left >= 0 {
+		t.Fatalf("the background pass did not hit the failing patch (left %d)", left)
 	}
 }

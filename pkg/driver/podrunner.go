@@ -553,7 +553,8 @@ func (r *PodRunner) Recover(ctx context.Context, _ FuseSource, mountpoint string
 		return fmt.Errorf("mount pod %s is stopping or ended (%s); the repair does not replace it", name, p.Status.Phase)
 	}
 	// the repair loop calls this too: the annotation must not stand between a dfuse
-	// that is back and its rebind. Startup recovery retries it (SyncAutoscalerMark).
+	// that is back and its rebind. Startup recovery checks again in the background
+	// (Driver.markAutoscaler).
 	if err := r.syncSafeToEvict(ctx, p); err != nil {
 		klog.ErrorS(err, "mount pod autoscaler annotation", "pod", name)
 	}
@@ -564,8 +565,8 @@ func (r *PodRunner) Recover(ctx context.Context, _ FuseSource, mountpoint string
 }
 
 // SyncAutoscalerMark brings the mount pod's AnnSafeToEvict in line with the
-// setting and says when it could not. Startup recovery calls it after the mount
-// is back, so a failure is retried with the recovery (Driver.retryRecovery).
+// setting and says when it could not. Startup recovery calls it, in the background,
+// for each mount that came back and retries a failure (Driver.markAutoscaler).
 func (r *PodRunner) SyncAutoscalerMark(ctx context.Context, mountpoint string) error {
 	name := r.PodName(mountpoint)
 	actx, cancel := r.apiContext(ctx)
