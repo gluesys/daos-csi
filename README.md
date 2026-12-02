@@ -108,6 +108,8 @@ NodeStageVolume 1.06s(dfuse over ofi+verbs) → Publish → 쓰기·읽기 → U
   - 앱 파드를 지우지 않는다. 작업을 죽일지는 사용자나 상위 스케줄러가 정한다.
 - **StorageClass `remountOnRecover: "true"`** 면 dfuse 가 다시 뜬 뒤 그 볼륨의 target 경로마다 새 마운트를 다시 bind 한다.
   - 앱 컨테이너의 volumeMount 에 **`mountPropagation: HostToContainer`** 가 있어야 컨테이너 안의 경로가 돌아온다. 없으면 파드를 다시 만들어야 한다.
+    daos-operator 차트의 `csi.mountPropagationWebhook.enabled` 를 켜면 operator 웹훅이 파드 생성 때 이 볼륨들의 volumeMount 에 넣어 준다
+    (이미 `mountPropagation` 을 정한 마운트는 그대로, 파드 애노테이션 `daos.gluesys.com/mount-propagation: "off"` 면 건드리지 않음).
   - **죽기 전에 열려 있던 파일(fd)은 돌아오지 않는다.** 새로 연 파일부터 정상이다.
   - pod 모드는 마운트 파드가 dfuse 를 그 자리에서 다시 띄운다. process 모드는 플러그인이 dfuse 를 다시 띄운다.
   - 한 노드에서 같은 볼륨을 **읽기 전용 파드와 쓰기 파드가 같은 마운트로** 쓰면 다시 bind 하지 않고 `RemountRefused` 를 남긴다.
@@ -139,6 +141,40 @@ NodeStageVolume 1.06s(dfuse over ofi+verbs) → Publish → 쓰기·읽기 → U
   - `--mount-safe-to-evict=false` 면 표식을 달지 않는다(DAOS 볼륨이 붙은 노드는 축소하지 않음). 재시작한 플러그인은 떠 있는 마운트 파드의
     표식을 설정에 맞게 고친다(파드는 교체하지 않음). 고치지 못하면 시작 복구와 별도로 백그라운드에서 재시도한다(API 서버가 느려도 CSI 요청 처리를 막지 않음).
   - preStop 대기가 없는 이전 버전의 마운트 파드에는 표식을 달지 않는다. 그 노드는 볼륨이 다시 stage 될 때까지 축소되지 않는다.
+
+## 노드 수용량과 우선순위 (ADR-csi-002 미결 4·5)
+- **노드당 볼륨 수.** pod 모드에서는 노드의 볼륨 하나가 그 노드의 파드 하나다. 마운트 파드는 `spec.nodeName` 으로 고정돼 스케줄러를
+  거치지 않으므로, 노드의 `maxPods`(기본 110)나 할당 가능 메모리(마운트 파드 하나 256 MiB 기본)를 넘기면 kubelet 이 거부하고
+  그 볼륨의 stage 가 실패한다. stage 오류에 kubelet 의 사유가 나오고, 거부된 마운트 파드는 그 자리에서 지운다.
+  - 마운트 파드는 `system-node-critical` 이라 kubelet 이 바로 거부하지 않고 **자리를 만들려고 그 노드의 덜 중요한 파드를 축출한다.**
+    축출할 파드가 없으면 `UnexpectedAdmissionError`(`no set of running pods found to reclaim resources`)로 거부한다(레인 B, 1.31).
+    메모리 requests 를 둔 앱 파드가 있는 노드에서는 볼륨을 하나 더 붙이려다 다른 앱이 축출될 수 있다. 아래 상한을 두는 이유다.
+  - `--max-volumes-per-node=N` 을 주면 `NodeGetInfo` 로 알린다. 스케줄러는 그 노드에 이 드라이버의 볼륨이 N 개를 넘게 붙을 파드를
+    배치하지 않는다(CSINode allocatable, 파드는 Pending `exceed max volume count`). attach 가 없는 드라이버에도 적용된다(레인 B 확인).
+    0 은 제한 없음이다. 값을 바꾸면 노드 플러그인이 재시작해 다시 등록할 때 반영된다(떠 있는 마운트 파드는 그대로).
+  - N 은 다음 셋 중 가장 작은 값 이하로 잡는다. 마운트 파드 하나는 메모리 256 MiB(기본, `--mount-memory`)와 CPU 100m 을 요청한다.
+    - `maxPods` − 그 노드에서 도는 다른 파드 수(앱 파드 포함)
+    - (할당 가능 메모리 − 다른 파드들의 메모리 requests) ÷ 마운트 파드 메모리
+    - (할당 가능 CPU − 다른 파드들의 CPU requests) ÷ 100m
+  - 계산이 0 이하로 나오면 그 노드에는 볼륨을 붙일 여유가 없다는 뜻이다. 플래그의 0 은 "제한 없음"이므로 0 을 그대로 주면 안 된다
+    노드에서 DAOS 볼륨을 받지 않게 하려면 DAOS PVC 를 쓰는 파드에 노드 플러그인이 도는 노드의 레이블로 필수 node affinity
+    (또는 nodeSelector)를 준다. 노드 플러그인을 빼는 것만으로는 막히지 않는다. 그 노드의 CSINode 에 이 드라이버가 없으면 스케줄러는
+    상한 없이 파드를 배치하고, 파드는 그 노드에서 볼륨을 마운트하지 못한 채 ContainerCreating 에 머문다.
+- **`system-node-critical`.** 노드 플러그인과 마운트 파드는 이 우선순위로 뜬다. 일부 클러스터(GKE 등)는 API 서버의
+  `limitedResources` 설정으로 critical 우선순위를 그 이름을 담은 ResourceQuota 가 있는 네임스페이스에서만 허용하고, 다른 곳에서는
+  `insufficient quota to match these scopes` 로 거부한다. 마운트 파드 생성이 이렇게 거부되면 stage 오류가 쿼터를 안내한다.
+  daos-operator 차트는 기본으로 그 쿼터(`criticalPodQuota`)를 만든다. 직접 배포하면 CSI 네임스페이스에 다음을 둔다.
+
+  ```yaml
+  apiVersion: v1
+  kind: ResourceQuota
+  metadata: {name: daos-critical-pods}
+  spec:
+    hard: {pods: "1000000"}
+    scopeSelector:
+      matchExpressions:
+        - {scopeName: PriorityClass, operator: In, values: [system-node-critical, system-cluster-critical]}
+  ```
 
 ## 알려진 제한 (Phase 2)
 - 노드 플러그인 재시작·업그레이드 중 그 노드의 DAOS PV I/O 가 끊긴다(FUSE). 상태 파일로 드라이버 쪽 dfuse 마운트는 다시 띄우지만,

@@ -70,6 +70,10 @@ type Config struct {
 	// mounts it at the same path). Recovery sweeps this driver's staging binds
 	// under it for dead FUSE mounts.
 	KubeletDir string
+	// MaxVolumesPerNode is reported in NodeGetInfo so the scheduler places no
+	// more DAOS volumes on a node than this (0: no limit). In mount pod mode
+	// every volume is one more pod on the node (ADR-csi-002 open question 5).
+	MaxVolumesPerNode int64
 }
 
 // Driver is the gRPC server for the three CSI services.
