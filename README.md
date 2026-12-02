@@ -157,7 +157,9 @@ NodeStageVolume 1.06s(dfuse over ofi+verbs) → Publish → 쓰기·읽기 → U
     - (할당 가능 메모리 − 다른 파드들의 메모리 requests) ÷ 마운트 파드 메모리
     - (할당 가능 CPU − 다른 파드들의 CPU requests) ÷ 100m
   - 계산이 0 이하로 나오면 그 노드에는 볼륨을 붙일 여유가 없다는 뜻이다. 플래그의 0 은 "제한 없음"이므로 0 을 그대로 주면 안 된다
-    (노드에서 DAOS 볼륨을 받지 않게 하려면 노드 플러그인을 그 노드에 두지 않는다).
+    노드에서 DAOS 볼륨을 받지 않게 하려면 DAOS PVC 를 쓰는 파드에 노드 플러그인이 도는 노드의 레이블로 필수 node affinity
+    (또는 nodeSelector)를 준다. 노드 플러그인을 빼는 것만으로는 막히지 않는다. 그 노드의 CSINode 에 이 드라이버가 없으면 스케줄러는
+    상한 없이 파드를 배치하고, 파드는 그 노드에서 볼륨을 마운트하지 못한 채 ContainerCreating 에 머문다.
 - **`system-node-critical`.** 노드 플러그인과 마운트 파드는 이 우선순위로 뜬다. 일부 클러스터(GKE 등)는 API 서버의
   `limitedResources` 설정으로 critical 우선순위를 그 이름을 담은 ResourceQuota 가 있는 네임스페이스에서만 허용하고, 다른 곳에서는
   `insufficient quota to match these scopes` 로 거부한다. 마운트 파드 생성이 이렇게 거부되면 stage 오류가 쿼터를 안내한다.
