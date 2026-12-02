@@ -58,10 +58,14 @@ func main() {
 		mountPrio  = flag.String("mount-priority-class", "system-node-critical", "mount pod priority class")
 		pullSecret = flag.String("mount-pull-secrets", "", "image pull secrets for mount pods, comma separated")
 		drainWait  = flag.Duration("mount-drain-wait", 5*time.Minute, "how long a mount pod being deleted waits for pods still using its mount (preStop)")
+		maxVols    = flag.Int64("max-volumes-per-node", 0, "most DAOS volumes the scheduler places on one node, reported in NodeGetInfo (0: no limit)")
 		safeEvict  = flag.Bool("mount-safe-to-evict", true, "mark mount pods cluster-autoscaler.kubernetes.io/safe-to-evict so the autoscaler can scale down a node with DAOS volumes (false: such nodes are kept)")
 	)
 	flag.Parse()
-	cfg := driver.Config{Name: *name, NodeID: *nodeID, Mode: driver.Mode(*mode), Endpoint: *endpoint, Namespace: *namespace, StagingDir: *stagingDir, KubeletDir: *kubeletDir}
+	cfg := driver.Config{Name: *name, NodeID: *nodeID, Mode: driver.Mode(*mode), Endpoint: *endpoint, Namespace: *namespace, StagingDir: *stagingDir, KubeletDir: *kubeletDir, MaxVolumesPerNode: *maxVols}
+	if *maxVols < 0 {
+		klog.Fatal("--max-volumes-per-node must not be negative")
+	}
 	if cfg.Mode != driver.ModeNode {
 		rc, err := restConfig(*kubeconfig)
 		if err != nil {

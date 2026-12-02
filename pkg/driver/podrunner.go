@@ -249,7 +249,7 @@ func (r *PodRunner) Start(ctx context.Context, src FuseSource, mountpoint string
 			return err
 		}
 		if _, err := pods.Create(ctx, spec, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
-			return fmt.Errorf("create mount pod %s: %w", name, err)
+			return fmt.Errorf("create mount pod %s: %w%s", name, err, createHint(err, r.PriorityClassName, r.Namespace))
 		}
 		klog.InfoS("created mount pod", "pod", name, "source", src.String(), "mountpoint", mountpoint)
 	} else {
@@ -325,7 +325,7 @@ func (r *PodRunner) waitMounted(ctx context.Context, name, mountpoint string) er
 		}
 		p, err := r.Client.CoreV1().Pods(r.Namespace).Get(ctx, name, metav1.GetOptions{})
 		if err == nil && (p.Status.Phase == corev1.PodFailed || p.Status.Phase == corev1.PodSucceeded) {
-			return fmt.Errorf("mount pod %s ended (%s) before mounting %s", name, p.Status.Phase, mountpoint)
+			return fmt.Errorf("mount pod %s ended (%s) before mounting %s%s", name, p.Status.Phase, mountpoint, rejectedHint(p))
 		}
 		if time.Now().After(deadline) {
 			// The pod is left in place: it may still be pulling its image or waiting
@@ -338,6 +338,39 @@ func (r *PodRunner) waitMounted(ctx context.Context, name, mountpoint string) er
 		case <-time.After(500 * time.Millisecond):
 		}
 	}
+}
+
+// createHint explains the create failures an operator can fix in the cluster
+// rather than in the driver (ADR-csi-002 open question 4).
+func createHint(err error, priorityClass, namespace string) string {
+	if !apierrors.IsForbidden(err) {
+		return ""
+	}
+	m := err.Error()
+	switch {
+	case strings.Contains(m, "quota") && strings.Contains(m, "PriorityClass"):
+		// The API server limits critical priority classes to namespaces with a
+		// matching ResourceQuota (AdmissionConfiguration limitedResources, as on GKE).
+		return fmt.Sprintf(" (the cluster limits priority class %s to namespaces with a matching ResourceQuota: "+
+			"create one in %s with a PriorityClass scopeSelector, or set a different mount pod priority class)", priorityClass, namespace)
+	case strings.Contains(m, "priority"):
+		return fmt.Sprintf(" (priority class %s is refused here: set a mount pod priority class namespace %s may use)", priorityClass, namespace)
+	}
+	return ""
+}
+
+// rejectedHint says why kubelet refused a mount pod at admission. The pod is
+// pinned to the node with spec.nodeName, so the scheduler never checks that it
+// fits; kubelet fails it instead (OutOfmemory, OutOfpods, ...).
+func rejectedHint(p *corev1.Pod) string {
+	if p.Status.Reason == "" && p.Status.Message == "" {
+		return ""
+	}
+	h := ": " + strings.TrimSpace(p.Status.Reason+" "+p.Status.Message)
+	if strings.HasPrefix(p.Status.Reason, "OutOf") {
+		h += " (the node has no room for one more mount pod: lower the volumes on this node with the driver's max volumes per node, or raise the node's allocatable or maxPods)"
+	}
+	return h
 }
 
 // podProblem says why a mount pod is not serving yet, for the NodeStage error.
