@@ -325,6 +325,10 @@ func (r *PodRunner) waitMounted(ctx context.Context, name, mountpoint string) er
 		}
 		p, err := r.Client.CoreV1().Pods(r.Namespace).Get(ctx, name, metav1.GetOptions{})
 		if err == nil && (p.Status.Phase == corev1.PodFailed || p.Status.Phase == corev1.PodSucceeded) {
+			// With restartPolicy Always a pod only ends when kubelet refuses or evicts it. It never
+			// serves again, and kubelet does not unstage a volume whose stage failed, so nothing
+			// else would remove it before a plugin restart: remove it now (the error keeps why).
+			r.removeEnded(ctx, p)
 			return fmt.Errorf("mount pod %s ended (%s) before mounting %s%s", name, p.Status.Phase, mountpoint, rejectedHint(p))
 		}
 		if time.Now().After(deadline) {
@@ -337,6 +341,17 @@ func (r *PodRunner) waitMounted(ctx context.Context, name, mountpoint string) er
 			return fmt.Errorf("waiting for mount pod %s: %w (%s)", name, ctx.Err(), podProblem(p, err))
 		case <-time.After(500 * time.Millisecond):
 		}
+	}
+}
+
+// removeEnded deletes an ended mount pod, only that very pod (its UID).
+func (r *PodRunner) removeEnded(ctx context.Context, p *corev1.Pod) {
+	ctx, cancel := r.apiContext(ctx)
+	defer cancel()
+	uid := p.UID
+	err := r.Client.CoreV1().Pods(r.Namespace).Delete(ctx, p.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}})
+	if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+		klog.ErrorS(err, "remove ended mount pod", "pod", p.Name)
 	}
 }
 
@@ -361,13 +376,17 @@ func createHint(err error, priorityClass, namespace string) string {
 
 // rejectedHint says why kubelet refused a mount pod at admission. The pod is
 // pinned to the node with spec.nodeName, so the scheduler never checks that it
-// fits; kubelet fails it instead (OutOfmemory, OutOfpods, ...).
+// fits; kubelet fails it instead. A plain pod gets OutOfmemory, OutOfpods and
+// the like. A critical one (system-node-critical, the default) first makes
+// kubelet look for pods to evict for it, and when there are none it fails with
+// UnexpectedAdmissionError "... no set of running pods found to reclaim
+// resources" (seen on Kubernetes 1.31, ADR-csi-002 appendix E).
 func rejectedHint(p *corev1.Pod) string {
 	if p.Status.Reason == "" && p.Status.Message == "" {
 		return ""
 	}
 	h := ": " + strings.TrimSpace(p.Status.Reason+" "+p.Status.Message)
-	if strings.HasPrefix(p.Status.Reason, "OutOf") {
+	if strings.HasPrefix(p.Status.Reason, "OutOf") || strings.Contains(p.Status.Message, "reclaim resources") {
 		h += " (the node has no room for one more mount pod: lower the volumes on this node with the driver's max volumes per node, or raise the node's allocatable or maxPods)"
 	}
 	return h

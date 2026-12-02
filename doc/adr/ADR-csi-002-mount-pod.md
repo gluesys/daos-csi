@@ -187,9 +187,11 @@ B 만으로는 부족하다. HPC 작업은 파일을 오래 열어 둔다. 경�
 1. ~~노드 agent 재시작 시 떠 있는 dfuse 의 동작~~ → 영향 없음(부록 A-1). 남은 것: agent 가 없는 동안 rank 장애나 풀 맵 변경이 겹치는 경우, verbs provider.
 2. ~~dfuse 메모리~~ → 큐 1개 기준 볼륨당 100~160 MiB, 큐 하나당 30~40 MiB 추가(부록 A-2). 남은 것: verbs provider 와 큰 노드에서의 기본 스레드 수.
 3. ~~preStop 대기로 drain 순서 문제가 실제로 풀리는지~~ → `kubectl drain` 실기 통과(부록 C), 클러스터 오토스케일러는 부록 D(마운트 파드에 safe-to-evict 표식).
-4. `system-node-critical` 을 CSI 네임스페이스에서 쓸 수 있는지. 클러스터의 ResourceQuota 나 admission 설정에 따라 다르다.
-5. 대상 환경의 노드당 예상 볼륨 수와 `maxPods`.
-6. HostToContainer 주입(4절)을 operator 웹훅으로 할지.
+4. ~~`system-node-critical` 을 CSI 네임스페이스에서 쓸 수 있는지~~ → 쿼터로 해결(부록 E-1). daos-operator 차트가 critical 우선순위를 담은
+   ResourceQuota 를 기본으로 만든다(`criticalPodQuota`). 남은 것: 다른 네임스페이스의 DaosSystem, 실제 GKE 실기.
+5. ~~노드당 볼륨 수와 `maxPods`~~ → `--max-volumes-per-node`(차트 `csi.maxVolumesPerNode`)로 스케줄러가 막는다. 노드당 50개 실측(부록 E-2).
+   남은 것: 대상 환경 수치(고객 노드의 allocatable·볼륨 수)로 기본값을 정할지.
+6. ~~HostToContainer 주입을 operator 웹훅으로 할지~~ → 한다. remountOnRecover 볼륨에만, 차트 `csi.mountPropagationWebhook`(기본 꺼짐, 부록 E-3).
 
 ## 검증 계획 (실장비, 레인 B 와 레인 A)
 
@@ -457,3 +459,67 @@ peer group 기준 재실기(d742e57)도 세 경우 모두 같았다. 플러그�
     `Recover` 자체와 stage 중(Start)의 실패는 로그만 남긴다. 재연결 루프도 `Recover` 를 쓰므로, 표식 때문에 돌아온 dfuse 의 재바인드를 건너뛰면 안 된다.
 - 실제 오토스케일러를 붙인 축소 실기는 하지 않았다. 레인 B 에는 노드를 지우고 만드는 클라우드 공급자가 없다.
 
+## 부록 E. 미결 4~6 (2026-12-02)
+
+구현은 daos-csi !17 과 daos-operator !148 이다. 실기는 레인 B(Kubernetes 1.31.14)의 exaci5-2b 노드(allocatable 메모리 15.2 GiB, maxPods 110)에서 했다.
+
+### E-1. critical 우선순위와 쿼터 (미결 4)
+
+- API 서버의 `AdmissionConfiguration` 에 `limitedResources`(pods, PriorityClass `system-node-critical`·`system-cluster-critical`)가 있으면
+  그 우선순위 파드는 **같은 우선순위를 scopeSelector 로 담은 ResourceQuota 가 있는 네임스페이스에서만** 만들어진다. 다른 곳에서는
+  `insufficient quota to match these scopes` 로 거부된다. GKE 가 이렇게 설정돼 있다.
+- 마운트 파드만의 문제가 아니다. 노드 플러그인 DaemonSet, hostMounts, operator 가 만드는 agent·server·hostprep 파드가 모두 `system-node-critical` 이다.
+- **결정:** daos-operator 차트가 릴리스 네임스페이스에 그 쿼터를 기본으로 만든다(`criticalPodQuota.enabled: true`, pods 1000000).
+  제한이 없는 클러스터에서는 아무 영향이 없다(레인 B 에서 `pods: 6/1M` 로 세기만 함). CSI 를 켜면 DaosSystem 네임스페이스가 릴리스 네임스페이스와 같아야 하므로
+  보통은 이것으로 충분하다. DaosSystem 을 다른 네임스페이스에 두면(operator 가 실행 중에 만든다) 그곳 쿼터는 사용자가 만든다. 차트가 미리 만들면
+  네임스페이스가 없어서 설치가 실패하기 때문이다.
+- 마운트 파드 생성이 이렇게 거부되면 stage 오류가 쿼터를 안내한다. 실제 `limitedResources` 설정은 레인 B 의 API 서버를 바꿔야 해서 실기하지 않았다(단위 시험만).
+
+### E-2. 노드당 볼륨 수 (미결 5)
+
+마운트 파드는 `spec.nodeName` 으로 고정돼 스케줄러를 거치지 않는다. 그래서 노드가 받을 수 있는지를 스케줄러가 보지 않는다.
+
+**상한.** `--max-volumes-per-node=N` 을 `NodeGetInfo.max_volumes_per_node` 로 알린다. kubelet 이 CSINode `allocatable.count` 에 적고,
+스케줄러의 NodeVolumeLimits 가 그 노드에 이 드라이버의 볼륨이 N 개를 넘게 될 파드를 거른다. **attach 가 없는 드라이버(`attachRequired: false`)에도
+적용된다**(레인 B: N=50 에서 51번째 볼륨의 파드가 `1 node(s) exceed max volume count` 로 Pending). 값을 0 으로 바꾸고 플러그인을 재시작하면
+`allocatable` 이 사라지고 그 파드가 배치됐다. 플러그인 재시작 동안 떠 있던 마운트 파드 50개는 그대로였다.
+
+**실측(N=50, 앱 파드 5개 × 볼륨 10개, `daos-e2e` SX).**
+
+| 항목 | 값 |
+|---|---|
+| PVC 51개 프로비저닝(Bound) | 1분 46초 |
+| 앱 파드 생성 → Ready(볼륨 10개씩) | 33~49 s, 다섯 개 모두 50 s 안 |
+| 마운트 파드 생성 → Ready | 1 s 이하(50개 모두) |
+| dfuse RSS | 볼륨당 97 MiB(최소 97.1·최대 97.5), 합 4.8 GiB |
+| 노드 메모리 requests | 13 138 MiB(allocatable 의 84 %) — 마운트 파드 50 × 256 MiB 가 대부분 |
+| 노드 CPU requests | 5 220 m(43 %) — 마운트 파드 하나 100 m |
+| 노드 파드 수 | 62 / 110 |
+
+이 노드의 한도는 **메모리 requests 로 약 59개**다(파드 수로는 100개 남짓). 실제 RSS 는 requests 의 38 % 다.
+
+**넘쳤을 때.** 상한을 끄고 볼륨 11개를 더 붙이자 마운트 파드 3개가 거부됐다. 사유는 `OutOfmemory` 가 아니었다.
+마운트 파드가 `system-node-critical` 이라 kubelet 은 **자리를 만들려고 그 노드의 덜 중요한 파드를 축출하려 하고**, 축출할 것이 없으면
+`UnexpectedAdmissionError: ... no set of running pods found to reclaim resources` 로 거부한다. 시험 앱에는 requests 가 없어 축출되지 않았다.
+**메모리 requests 를 둔 앱이 있는 노드에서는 볼륨 하나를 더 붙이려다 다른 앱이 축출될 수 있다.** 상한을 두는 가장 큰 이유다.
+
+- stage 오류는 kubelet 의 사유와 함께 상한·allocatable·maxPods 를 고치라고 안내한다(`OutOf*` 와 이 critical 형태 둘 다).
+- 거부된 마운트 파드는 stage 가 그 자리에서 지운다. stage 가 한 번도 성공하지 않은 볼륨은 kubelet 이 unstage 하지 않으므로, 그대로 두면
+  플러그인이 재시작할 때까지 남았다(레인 B 에서 3개가 남은 것을 보고 고침).
+- **N 을 정하는 법:** `min(maxPods − 노드의 다른 파드 수, (allocatable 메모리 − 다른 파드 메모리 requests) / 마운트 파드 메모리,
+  (allocatable CPU − 다른 파드 CPU requests) / 100m)`. 마운트 파드는 CPU 도 100m 을 요청한다(레인 B 의 12코어 노드에서 50개가 43 %).
+  계산이 0 이하면 그 노드에 볼륨을 붙일 여유가 없다는 뜻이고, 플래그의 0 은 "제한 없음"이므로 그대로 주면 안 된다.
+  기본값은 0(제한 없음)으로 둔다. 노드 크기가 환경마다 달라 하나로 정할 수 없다.
+
+### E-3. HostToContainer 주입 (미결 6)
+
+- **결정:** daos-operator 웹훅이 넣는다. 대상은 이 드라이버의 볼륨 가운데 `remountOnRecover: "true"` 인 것뿐이다. 바인딩된 PVC 는 PV 의
+  volumeAttributes 를, 아직 바인딩 전이면 StorageClass 를 본다. 인라인 CSI·ephemeral 볼륨도 같다.
+  - 컨테이너와 init 컨테이너의 volumeMount 중 `mountPropagation` 을 정하지 않은 것에만 넣는다. 사용자가 정한 값은 그대로 둔다.
+  - 파드 애노테이션 `daos.gluesys.com/mount-propagation: "off"` 면 건드리지 않는다. 넣은 볼륨은 `daos.gluesys.com/mount-propagation-injected` 에 적는다.
+  - 거부하지 않는다(failurePolicy Ignore). 웹훅이 없어도 파드는 돌고, dfuse 재기동 뒤 경로만 돌아오지 않는다(지금과 같음).
+  - 서버·인증서·MutatingWebhookConfiguration 은 인터셉션 웹훅과 같이 쓴다. 둘 중 하나만 켜도 된다.
+- **기본은 꺼짐이다.** 제외 네임스페이스 밖의 모든 파드 생성에 호출되므로, operator 가 내려가 있으면 파드 생성이 timeoutSeconds(기본 5 s)만큼 늦어진다.
+  remountOnRecover 를 쓰는 클러스터에서 켠다.
+- **실기:** HostToContainer 없이 만든 앱 파드에 웹훅이 넣었고(PVC 바인딩 전, StorageClass 경로), 마운트 파드의 dfuse 를 `kill -9` 하자
+  쓰기 5회(약 3 s) 실패 뒤 같은 경로로 다시 썼다. 마운트 파드에 `Remounted` Event 가 남았다.

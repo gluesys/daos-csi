@@ -965,23 +965,34 @@ func TestCreateRefusedByPriorityQuotaSaysHowToFix(t *testing.T) {
 // ADR-csi-002 open question 5: kubelet rejects a pinned pod the node has no
 // room for; the stage error carries kubelet's reason and what to change.
 func TestRejectedMountPodSaysTheNodeIsFull(t *testing.T) {
-	ctx := context.Background()
-	r, cs := newTestPodRunner(newFakeMounts())
-	mp := "/var/lib/daos-csi/mounts/pvc-1"
-	go func() {
-		time.Sleep(100 * time.Millisecond)
-		p, err := cs.CoreV1().Pods("daos-system").Get(ctx, r.PodName(mp), metav1.GetOptions{})
-		if err != nil {
-			return
+	for _, c := range []struct{ reason, message string }{
+		{"OutOfmemory", "Pod was rejected: Node didn't have enough resource: memory"},
+		// a critical pod: kubelet looked for pods to evict and found none (lane B, 1.31)
+		{"UnexpectedAdmissionError", "Pod was rejected: Unexpected error while attempting to recover from admission failure: " +
+			"preemption: error finding a set of pods to preempt: no set of running pods found to reclaim resources: [(res: memory, q: 76394496), ]"},
+	} {
+		ctx := context.Background()
+		r, cs := newTestPodRunner(newFakeMounts())
+		mp := "/var/lib/daos-csi/mounts/pvc-1"
+		go func() {
+			time.Sleep(100 * time.Millisecond)
+			p, err := cs.CoreV1().Pods("daos-system").Get(ctx, r.PodName(mp), metav1.GetOptions{})
+			if err != nil {
+				return
+			}
+			p.Status.Phase = corev1.PodFailed
+			p.Status.Reason = c.reason
+			p.Status.Message = c.message
+			_, _ = cs.CoreV1().Pods("daos-system").UpdateStatus(ctx, p, metav1.UpdateOptions{})
+		}()
+		err := r.Start(ctx, FuseSource{Pool: "pu", Container: "cu"}, mp)
+		if err == nil || !strings.Contains(err.Error(), c.reason) || !strings.Contains(err.Error(), "max volumes per node") {
+			t.Fatalf("%s: the error must say kubelet rejected it and what to change: %v", c.reason, err)
 		}
-		p.Status.Phase = corev1.PodFailed
-		p.Status.Reason = "OutOfmemory"
-		p.Status.Message = "Pod was rejected: Node didn't have enough resource: memory"
-		_, _ = cs.CoreV1().Pods("daos-system").UpdateStatus(ctx, p, metav1.UpdateOptions{})
-	}()
-	err := r.Start(ctx, FuseSource{Pool: "pu", Container: "cu"}, mp)
-	if err == nil || !strings.Contains(err.Error(), "OutOfmemory") || !strings.Contains(err.Error(), "max volumes per node") {
-		t.Fatalf("the error must say kubelet rejected it: %v", err)
+		// a never-staged volume is never unstaged: the refused pod must not stay behind
+		if _, err := cs.CoreV1().Pods("daos-system").Get(ctx, r.PodName(mp), metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("%s: the refused mount pod must be removed: %v", c.reason, err)
+		}
 	}
 }
 

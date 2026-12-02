@@ -145,10 +145,19 @@ NodeStageVolume 1.06s(dfuse over ofi+verbs) → Publish → 쓰기·읽기 → U
 ## 노드 수용량과 우선순위 (ADR-csi-002 미결 4·5)
 - **노드당 볼륨 수.** pod 모드에서는 노드의 볼륨 하나가 그 노드의 파드 하나다. 마운트 파드는 `spec.nodeName` 으로 고정돼 스케줄러를
   거치지 않으므로, 노드의 `maxPods`(기본 110)나 할당 가능 메모리(마운트 파드 하나 256 MiB 기본)를 넘기면 kubelet 이 거부하고
-  (`OutOfpods`·`OutOfmemory`) 그 볼륨의 stage 가 실패한다. stage 오류에 kubelet 의 사유가 나온다.
+  그 볼륨의 stage 가 실패한다. stage 오류에 kubelet 의 사유가 나오고, 거부된 마운트 파드는 그 자리에서 지운다.
+  - 마운트 파드는 `system-node-critical` 이라 kubelet 이 바로 거부하지 않고 **자리를 만들려고 그 노드의 덜 중요한 파드를 축출한다.**
+    축출할 파드가 없으면 `UnexpectedAdmissionError`(`no set of running pods found to reclaim resources`)로 거부한다(레인 B, 1.31).
+    메모리 requests 를 둔 앱 파드가 있는 노드에서는 볼륨을 하나 더 붙이려다 다른 앱이 축출될 수 있다. 아래 상한을 두는 이유다.
   - `--max-volumes-per-node=N` 을 주면 `NodeGetInfo` 로 알린다. 스케줄러는 그 노드에 이 드라이버의 볼륨이 N 개를 넘게 붙을 파드를
-    배치하지 않는다(CSINode allocatable, 파드는 Pending). 0 은 제한 없음이다. 값을 바꾸면 노드 플러그인이 재시작해 다시 등록할 때 반영된다.
-  - N 은 `maxPods` 에서 그 노드의 다른 파드 수를 뺀 값과, 남는 할당 가능 메모리를 마운트 파드 메모리로 나눈 값 중 작은 쪽으로 잡는다.
+    배치하지 않는다(CSINode allocatable, 파드는 Pending `exceed max volume count`). attach 가 없는 드라이버에도 적용된다(레인 B 확인).
+    0 은 제한 없음이다. 값을 바꾸면 노드 플러그인이 재시작해 다시 등록할 때 반영된다(떠 있는 마운트 파드는 그대로).
+  - N 은 다음 셋 중 가장 작은 값 이하로 잡는다. 마운트 파드 하나는 메모리 256 MiB(기본, `--mount-memory`)와 CPU 100m 을 요청한다.
+    - `maxPods` − 그 노드에서 도는 다른 파드 수(앱 파드 포함)
+    - (할당 가능 메모리 − 다른 파드들의 메모리 requests) ÷ 마운트 파드 메모리
+    - (할당 가능 CPU − 다른 파드들의 CPU requests) ÷ 100m
+  - 계산이 0 이하로 나오면 그 노드에는 볼륨을 붙일 여유가 없다는 뜻이다. 플래그의 0 은 "제한 없음"이므로 0 을 그대로 주면 안 된다
+    (노드에서 DAOS 볼륨을 받지 않게 하려면 노드 플러그인을 그 노드에 두지 않는다).
 - **`system-node-critical`.** 노드 플러그인과 마운트 파드는 이 우선순위로 뜬다. 일부 클러스터(GKE 등)는 API 서버의
   `limitedResources` 설정으로 critical 우선순위를 그 이름을 담은 ResourceQuota 가 있는 네임스페이스에서만 허용하고, 다른 곳에서는
   `insufficient quota to match these scopes` 로 거부한다. 마운트 파드 생성이 이렇게 거부되면 stage 오류가 쿼터를 안내한다.
