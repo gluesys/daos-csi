@@ -158,9 +158,12 @@ type PodRunner struct {
 	StagingDir string
 	// AgentDir is the host directory with the node agent's daos_agent.sock
 	// (DaosSystem spec.clientAgent).
-	AgentDir          string
-	Args              []string // extra dfuse flags
-	Memory            string   // memory request = limit; "" = 256Mi plus perEQMemory per extra --eq-count
+	AgentDir string
+	Args     []string // extra dfuse flags
+	// Env is added to the mount pod's environment as NAME=value (FabricAddr.Env:
+	// the pinned client address; the pod runs on this node, so the address is its own).
+	Env               []string
+	Memory            string // memory request = limit; "" = 256Mi plus perEQMemory per extra --eq-count
 	PriorityClassName string
 	PullSecrets       []string
 	Mounter           Mounter
@@ -750,7 +753,7 @@ func (r *PodRunner) podSpec(name string, src FuseSource, mountpoint string, owne
 				Name:    "dfuse",
 				Image:   r.Image,
 				Command: append([]string{"/bin/sh", "-c", mountScript, "dfuse-mount", mountpoint}, args...),
-				Env:     []corev1.EnvVar{{Name: "DAOS_AGENT_DRPC_DIR", Value: agentDirInPod}},
+				Env:     mountPodEnv(r.Env),
 				Lifecycle: &corev1.Lifecycle{PreStop: &corev1.LifecycleHandler{Exec: &corev1.ExecAction{
 					Command: []string{"/bin/sh", "-c", drainScript, "dfuse-drain", mountpoint, kubelet + "/pods/", fmt.Sprint(int64(drain / time.Second))},
 				}}},
@@ -778,4 +781,14 @@ func (r *PodRunner) podSpec(name string, src FuseSource, mountpoint string, owne
 			},
 		},
 	}, nil
+}
+
+// mountPodEnv is the dfuse container's environment: the agent socket, then extra NAME=value pairs.
+func mountPodEnv(extra []string) []corev1.EnvVar {
+	env := []corev1.EnvVar{{Name: "DAOS_AGENT_DRPC_DIR", Value: agentDirInPod}}
+	for _, kv := range extra {
+		k, v, _ := strings.Cut(kv, "=")
+		env = append(env, corev1.EnvVar{Name: k, Value: v})
+	}
+	return env
 }

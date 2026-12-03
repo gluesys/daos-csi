@@ -67,9 +67,11 @@ type FuseRunner interface {
 // volume, as children of the node plugin. The mount lives as long as the
 // process; recoverMounts re-creates them after a plugin restart.
 type DfuseRunner struct {
-	Bin     string   // dfuse
-	Umount  string   // fusermount3
-	Args    []string // extra dfuse flags (e.g. --disable-caching)
+	Bin    string   // dfuse
+	Umount string   // fusermount3
+	Args   []string // extra dfuse flags (e.g. --disable-caching)
+	// Env is added to dfuse's environment (FabricAddr.Env: the pinned client address).
+	Env     []string
 	Mounter Mounter
 	Timeout time.Duration // how long to wait for the mount; 0 means 30s
 
@@ -127,6 +129,9 @@ func (r *DfuseRunner) Start(ctx context.Context, src FuseSource, mountpoint stri
 	}
 	args = append(args, r.Args...)
 	cmd := exec.Command(r.Bin, args...)
+	if len(r.Env) > 0 {
+		cmd.Env = append(os.Environ(), r.Env...)
+	}
 	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start dfuse: %w", err)
