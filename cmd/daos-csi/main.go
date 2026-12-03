@@ -60,7 +60,7 @@ func main() {
 		drainWait  = flag.Duration("mount-drain-wait", 5*time.Minute, "how long a mount pod being deleted waits for pods still using its mount (preStop)")
 		maxVols    = flag.Int64("max-volumes-per-node", 0, "most DAOS volumes the scheduler places on one node, reported in NodeGetInfo (0: no limit)")
 		fabSubnet  = flag.String("fabric-subnet", "", "IPv4 CIDR holding this node's fabric address: dfuse advertises that address (D_INTERFACE) instead of its interface's first one (node mode)")
-		fabProv    = flag.String("fabric-provider", "", "the system's fabric provider (e.g. ofi+tcp, ofi+verbs;ofi_rxm); verbs takes the interface's RDMA device as D_DOMAIN")
+		fabProv    = flag.String("fabric-provider", "", "the system's fabric provider (e.g. ofi+tcp, ofi+verbs;ofi_rxm); verbs takes the interface's RDMA device as D_DOMAIN. Required with --fabric-subnet unless --fabric-domain is given")
 		fabDomain  = flag.String("fabric-domain", "", "D_DOMAIN for the pinned address; default the interface (tcp) or its RDMA device (verbs)")
 		safeEvict  = flag.Bool("mount-safe-to-evict", true, "mark mount pods cluster-autoscaler.kubernetes.io/safe-to-evict so the autoscaler can scale down a node with DAOS volumes (false: such nodes are kept)")
 	)

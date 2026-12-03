@@ -72,6 +72,11 @@ func resolveFabric(subnet, provider, domain string, list ifaceLister, sysNet str
 	if err != nil || cidr.IP.To4() == nil {
 		return nil, fmt.Errorf("fabric subnet %q is not an IPv4 CIDR", subnet)
 	}
+	if provider == "" && domain == "" {
+		// the domain depends on the provider (the interface for tcp, its RDMA device for
+		// verbs); guessing tcp on a verbs fabric would start every dfuse on the wrong domain
+		return nil, fmt.Errorf("fabric subnet %s needs the system's provider (--fabric-provider) or an explicit --fabric-domain", subnet)
+	}
 	ifs, err := list()
 	if err != nil {
 		return nil, err

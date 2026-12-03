@@ -77,6 +77,13 @@ func TestResolveFabricRefusals(t *testing.T) {
 	if _, err := resolveFabric("10.10.35.120/30", "ofi+verbs;ofi_rxm", "", list, t.TempDir()); err == nil || !strings.Contains(err.Error(), "set the fabric domain") {
 		t.Errorf("verbs without a device: %v", err)
 	}
+	// no provider and no domain: refuse rather than guess tcp's domain on a verbs fabric
+	if _, err := resolveFabric("10.10.35.120/30", "", "", list, t.TempDir()); err == nil || !strings.Contains(err.Error(), "--fabric-provider") {
+		t.Errorf("no provider, no domain: %v", err)
+	}
+	if a, err := resolveFabric("10.10.35.120/30", "", "mlx5_0", list, t.TempDir()); err != nil || a.Domain != "mlx5_0" {
+		t.Errorf("explicit domain without provider: %+v %v", a, err)
+	}
 	var none *FabricAddr
 	if none.Env() != nil {
 		t.Error("no pin, no environment")

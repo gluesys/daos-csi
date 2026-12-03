@@ -185,7 +185,7 @@ NodeStageVolume 1.06s(dfuse over ofi+verbs) → Publish → 쓰기·읽기 → U
   dfuse(process 모드)와 마운트 파드(pod 모드) 환경에 넣는다. 이름 대신 주소를 받으면 mercury 는 그 주소를 쓴다.
   - agent 는 클라이언트가 요청한 `D_INTERFACE`·`D_DOMAIN` 을 검증하지 못해도 그대로 돌려준다. 그래서 agent 설정은 바꾸지 않는다.
     agent 설정 `fabric_ifaces` 에 주소를 넣는 방법은 agent 가 인터페이스 이름 검사로 거부한다(2.8, 레인 B 확인).
-  - `--fabric-provider` 는 시스템의 provider(`ofi+tcp`, `ofi+verbs;ofi_rxm`)다. verbs 에서 RDMA 장치를 못 찾으면 `--fabric-domain` 으로 준다.
+  - `--fabric-provider` 는 시스템의 provider(`ofi+tcp`, `ofi+verbs;ofi_rxm`)이며, `--fabric-domain` 을 주지 않으면 필수다(없으면 시작하지 않음). verbs 에서 RDMA 장치를 못 찾으면 `--fabric-domain` 으로 준다.
   - 대역 안에 이 노드의 주소가 없거나 둘 이상이면 플러그인이 시작하지 않는다(그 노드에서 시간 초과하는 볼륨을 만드는 대신).
   - 값을 바꾸면 새로 뜨는 마운트 파드부터 적용된다. 떠 있는 마운트 파드는 그대로다.
 - daos-operator 차트에서는 `system.spec.client.fabricSubnet`(차트가 만드는 시스템) 또는 `csi.fabricSubnet` 으로 켠다.
