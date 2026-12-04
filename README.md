@@ -176,6 +176,20 @@ NodeStageVolume 1.06s(dfuse over ofi+verbs) → Publish → 쓰기·읽기 → U
         - {scopeName: PriorityClass, operator: In, values: [system-node-critical, system-cluster-critical]}
   ```
 
+## 클라이언트 주소 고정 (`--fabric-subnet`)
+- **문제.** agent 는 클라이언트에게 인터페이스 **이름**(ens19, ib0)을 알려 주고, mercury 는 그 인터페이스의 **첫 IPv4 주소**를 자기 주소로
+  서버에 알린다. 같은 패브릭의 다른 대역에 닿으려고 인터페이스에 별칭 주소를 붙이면, 서버가 답할 수 없는 주소를 알릴 수 있다.
+  이때 관리 경로(`dmg`)는 되는데 볼륨 마운트와 `daos` 명령은 `DER_TIMEDOUT` 으로 실패한다(2026-11-29, 레인 B 재현 12-03).
+- **동작.** `--fabric-subnet=<CIDR>` 을 주면 노드 플러그인이 시작할 때 그 대역에 있는 이 노드의 주소 하나를 찾는다.
+  그 주소를 `D_INTERFACE`, 인터페이스(tcp) 또는 그 RDMA 장치(verbs, `/sys/class/net/<if>/device/infiniband`)를 `D_DOMAIN` 으로
+  dfuse(process 모드)와 마운트 파드(pod 모드) 환경에 넣는다. 이름 대신 주소를 받으면 mercury 는 그 주소를 쓴다.
+  - agent 는 클라이언트가 요청한 `D_INTERFACE`·`D_DOMAIN` 을 검증하지 못해도 그대로 돌려준다. 그래서 agent 설정은 바꾸지 않는다.
+    agent 설정 `fabric_ifaces` 에 주소를 넣는 방법은 agent 가 인터페이스 이름 검사로 거부한다(2.8, 레인 B 확인).
+  - `--fabric-provider` 는 시스템의 provider(`ofi+tcp`, `ofi+verbs;ofi_rxm`)이며, `--fabric-domain` 을 주지 않으면 필수다(없으면 시작하지 않음). verbs 에서 RDMA 장치를 못 찾으면 `--fabric-domain` 으로 준다.
+  - 대역 안에 이 노드의 주소가 없거나 둘 이상이면 플러그인이 시작하지 않는다(그 노드에서 시간 초과하는 볼륨을 만드는 대신).
+  - 값을 바꾸면 새로 뜨는 마운트 파드부터 적용된다. 떠 있는 마운트 파드는 그대로다.
+- daos-operator 차트에서는 `system.spec.client.fabricSubnet`(차트가 만드는 시스템) 또는 `csi.fabricSubnet` 으로 켠다.
+
 ## 알려진 제한 (Phase 2)
 - 노드 플러그인 재시작·업그레이드 중 그 노드의 DAOS PV I/O 가 끊긴다(FUSE). 상태 파일로 드라이버 쪽 dfuse 마운트는 다시 띄우지만,
   **이미 실행 중인 파드 안의 마운트는 돌아오지 않는다**(파드에 묶인 bind 가 죽은 FUSE 를 가리킨다). 그 노드의 DAOS PV 파드를 다시
