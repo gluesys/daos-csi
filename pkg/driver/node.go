@@ -119,7 +119,7 @@ func (d *Driver) loadState(id string) (*volumeState, error) {
 // kubelet staging bind of those mounts becomes a dead FUSE mount. kubelet then
 // fails MountDevice on "mkdir globalmount: transport endpoint is not
 // connected" and never reaches NodeStage, so nothing on the CSI side can help
-// (exaci4-2, 2026-09-26). Clearing those dead binds is therefore done first
+// (a CI VM, 2026-09-26). Clearing those dead binds is therefore done first
 // and unconditionally: even when dfuse cannot be brought back here, kubelet
 // can then call NodeStage, which starts it.
 func (d *Driver) recoverMounts(ctx context.Context) error {

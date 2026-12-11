@@ -195,6 +195,8 @@ B 만으로는 부족하다. HPC 작업은 파일을 오래 열어 둔다. 경�
 
 ## 검증 계획 (실장비, 레인 B 와 레인 A)
 
+레인 A·레인 B 는 이 프로젝트의 CI 클러스터다(daos-operator `doc/compatibility.md` 상단 표). 레인 B 는 서버 노드 1대와 클라이언트 노드 1대를 쓴다.
+
 | 시험 | 합격 기준 |
 |---|---|
 | 앱 파드가 계속 쓰는 중에 노드 플러그인 파드 삭제 | 쓰기 오류 0, 열려 있던 fd 로 계속 쓰기, 데이터 해시 일치 |
@@ -225,8 +227,8 @@ e2e 에는 앞의 두 줄을 회귀 시험으로 넣는다. → daos-operator e2
 
 **환경.** 레인 B 를 k8s-ready 로 되돌린 뒤 공개 차트 0.3.0 을 새로 설치했다.
 
-- 서버: exaci5-2a, 1 rank, kdev, `ofi+tcp`
-- 클라이언트 노드: exaci5-2b, 12코어, 24 GiB, Rocky 8.10, CRI-O
+- 서버 노드: 1 rank, kdev, `ofi+tcp`
+- 클라이언트 노드: 12코어, 24 GiB, Rocky 8.10, CRI-O
 - 노드 agent: `spec.clientAgent` 사용
 - 이미지: `daos-client:2.8.0-20261124-g47deeeda`
 
@@ -303,7 +305,7 @@ e2e 에는 앞의 두 줄을 회귀 시험으로 넣는다. → daos-operator e2
 
 **아직 넣지 않은 것(다음 단계):** 4절의 `remountOnRecover`·VolumeCondition 보고, 5절의 preStop drain 대기. 모드 혼재는 다루지 않고 6절 절차로 대신한다.
 
-**레인 B 실기.** 노드 플러그인과 마운트 파드는 exaci5-2b 에 있다. 이미지는 이 브랜치를 로컬에서 빌드했다. 앱 파드는 UID 1001 이고, PVC 의 rootUID 는 1001 이다.
+**레인 B 실기.** 노드 플러그인과 마운트 파드는 클라이언트 노드에 있다. 이미지는 이 브랜치를 로컬에서 빌드했다. 앱 파드는 UID 1001 이고, PVC 의 rootUID 는 1001 이다.
 
 | 시험 | 결과 |
 |---|---|
@@ -396,7 +398,7 @@ e2e 에는 앞의 두 줄을 회귀 시험으로 넣는다. → daos-operator e2
   그래서 플러그인 컨테이너 자기 네임스페이스의 private 경로에 `bind,ro` 를 먼저 만들고, 그 마운트를 target 에 bind 한다. bind 는 읽기 전용 플래그를 복사한다.
 - **복구는 마운트 파드를 새로 만들거나 바꾸지 않는다.** 플러그인 시작 때의 복구(`recoverOne`)도 pod 모드에서는 같은 `Recover` 를 쓴다. 마운트 파드를 만드는 것은 이 노드에 배정된 파드의 요청(NodeStage, 또는 staged 상태에서 마운트 파드가 없을 때의 NodePublish)뿐이다. kubelet 은 이 노드에 배정된 파드에만 그 요청을 보내므로, 비우는 중인 노드에 마운트를 되살리지 않는다. 사라진 마운트 파드는 drain 이나 운영자가 지운 것이다. 다시 만들면 비우는 중인 노드에 마운트가 되살아난다.
 
-**레인 B 실기.** 서버는 exaci5-2a(1 rank, NVMe), 클라이언트는 exaci5-2b 다. 노드 agent 를 쓰고 `drainWait` 는 2분으로 두었다.
+**레인 B 실기.** 서버 노드는 1 rank(NVMe)이고 클라이언트 노드는 따로 있다. 노드 agent 를 쓰고 `drainWait` 는 2분으로 두었다.
 PVC 는 `remountOnRecover` 를 켠 것과 끈 것 두 개다. 앱 파드는 0.5초마다 새로 열어 덧붙이고, SIGTERM 을 받으면 10초 동안 1초마다 쓴다.
 
 | 시험 | 결과 |
@@ -408,7 +410,7 @@ PVC 는 `remountOnRecover` 를 켠 것과 끈 것 두 개다. 앱 파드는 0.5�
 | 정상 unstage(앱 파드 삭제) | preStop 대기 없이 10초 안에 마운트 파드 종료 |
 | 쓰는 중에 노드 플러그인 `rollout restart`(1단계 회귀) | 쓰기 오류 0, 마운트 파드 그대로 |
 
-**실제 `kubectl drain` (2026-12-01).** 앱은 Deployment 둘(remount 켬·끔)이고, `drain exaci5-2b --ignore-daemonsets --delete-emptydir-data` 를 `--force` 없이 돌렸다.
+**실제 `kubectl drain` (2026-12-01).** 앱은 Deployment 둘(remount 켬·끔)이고, `drain <클라이언트 노드> --ignore-daemonsets --delete-emptydir-data` 를 `--force` 없이 돌렸다.
 - drain 이 12초 만에 끝났다. 앱 두 개와 마운트 파드 두 개가 함께 퇴출됐다.
 - 두 앱 모두 **종료 중 10초 쓰기 10/10 성공**이다. 마운트 파드는 앱이 끝난 뒤 종료됐다.
 - 노드에 FUSE 마운트·상태 파일이 남지 않았다.
@@ -461,7 +463,7 @@ peer group 기준 재실기(d742e57)도 세 경우 모두 같았다. 플러그�
 
 ## 부록 E. 미결 4~6 (2026-12-02)
 
-구현은 daos-csi !17 과 daos-operator !148 이다. 실기는 레인 B(Kubernetes 1.31.14)의 exaci5-2b 노드(allocatable 메모리 15.2 GiB, maxPods 110)에서 했다.
+구현은 daos-csi !17 과 daos-operator !148 이다. 실기는 레인 B(Kubernetes 1.31.14)의 클라이언트 노드(allocatable 메모리 15.2 GiB, maxPods 110)에서 했다.
 
 ### E-1. critical 우선순위와 쿼터 (미결 4)
 

@@ -203,7 +203,7 @@ func (d *Driver) applyRootOwner(id, mnt string, o rootOwner) error {
 		// XATTR_CREATE: where it is honoured, a node that lost the race gets
 		// EEXIST and goes by the other node's marker, so a finished root is not
 		// turned back into pending. dfuse 2.8 --multi-user does not honour it
-		// (cxl2 gpuq 768: a second create succeeded), so there the race between
+		// (on a test host a second create succeeded), so there the race between
 		// two first stages remains; both write the same values, and the look
 		// again just before chown/chmod still keeps a done root.
 		if err := d.setxattr(mnt, rootOwnerXattr, "pending", xattrCreate); err != nil {
