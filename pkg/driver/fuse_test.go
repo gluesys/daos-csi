@@ -32,7 +32,7 @@ import (
 // A dfuse that never mounts must leave nothing behind: the killed process stayed
 // in procs until the reaper goroutine ran, so the next Start took the mount for
 // granted and the driver published a directory with no DAOS behind it
-// (exaci4-2, 2026-09-22).
+// (a CI VM, 2026-09-22).
 func TestDfuseRunnerForgetsAProcessThatNeverMounted(t *testing.T) {
 	dir := t.TempDir()
 	// a "dfuse" that runs but never mounts anything, whatever arguments it gets
@@ -65,7 +65,7 @@ func (neverMounted) IsLikelyNotMountPoint(string) (bool, error) { return true, n
 
 // A dfuse that died leaves a mountpoint where every stat fails with ENOTCONN, so
 // MkdirAll there fails with "file exists". Clearing the stale mount has to come
-// first or the volume can never be staged again (exaci4-2, 2026-09-23).
+// first or the volume can never be staged again (a CI VM, 2026-09-23).
 func TestDfuseRunnerClearsAStaleMountBeforeCreatingTheDirectory(t *testing.T) {
 	dir := t.TempDir()
 	mnt := filepath.Join(dir, "m")

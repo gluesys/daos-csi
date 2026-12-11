@@ -193,7 +193,7 @@ func TestNodeStagePublishAndRecovery(t *testing.T) {
 	// dead FUSE mount (every stat says ENOTCONN). A new Driver with the same
 	// StagingDir must clear that bind, bring dfuse back and bind it again --
 	// otherwise kubelet fails MountDevice on the dead directory and never calls
-	// NodeStage (exaci4-2, 2026-09-26).
+	// NodeStage (a CI VM, 2026-09-26).
 	mounts.mounts[staging] = mnt // what the previous version left
 	dead := &deadMounts{fakeMounts: mounts, dead: map[string]bool{staging: true}}
 	fuse2 := newFakeFuse()
@@ -346,7 +346,7 @@ func TestSanity(t *testing.T) {
 // A bind mount that stays on the same filesystem is invisible to
 // IsLikelyNotMountPoint (it compares st_dev with the parent), so unbind used to
 // skip the unmount and then fail to remove the directory with EBUSY, wedging
-// NodeUnpublish forever (exaci4-2, 2026-09-22).
+// NodeUnpublish forever (a CI VM, 2026-09-22).
 func TestUnbindUnmountsABindTheDeviceCheckCannotSee(t *testing.T) {
 	mounts := newFakeMounts()
 	d, err := New(Config{Endpoint: "unix://" + filepath.Join(t.TempDir(), "csi.sock"), NodeID: "node-a",
@@ -382,7 +382,7 @@ func (sameDeviceMounts) IsLikelyNotMountPoint(string) (bool, error) { return tru
 
 // A dfuse that died under the staging bind makes every stat there fail with
 // ENOTCONN. unbind used to give up on that error, so NodeUnstageVolume retried
-// forever and kubelet could never re-create the directory (exaci4-2,
+// forever and kubelet could never re-create the directory (a CI VM,
 // 2026-09-22, after a node plugin restart).
 func TestUnbindClearsAMountWhoseFuseIsDead(t *testing.T) {
 	mounts := newFakeMounts()
