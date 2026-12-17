@@ -61,6 +61,58 @@ const (
 	defaultRepairInterval = 10 * time.Second
 )
 
+// statTimeout bounds one stat of a mount. A dfuse that is alive but stuck -- its
+// pool lost the quorum of its pool service, or its fabric connection broke while
+// the link was down -- does not end, so its mount never answers ENOTCONN: a stat
+// of it blocks until dfuse answers, which may be never (a GPU test bed, 2026-12-17: every
+// dfuse on the cluster stuck for 6 h). Unbounded, that stat held the volume lock
+// and the repair pass that waits for every volume, so one stuck mount stopped
+// the repair of all of them.
+var statTimeout = 10 * time.Second
+
+// errMountHung is what a bounded stat returns when the mount did not answer in time.
+var errMountHung = errors.New("the mount does not answer: its dfuse is stuck")
+
+// boundedStat returns stat bounded by timeout. The stat that ran out cannot be
+// cancelled (it waits in the kernel for dfuse); until it returns, later stats of
+// the same path fail at once instead of starting another one that would wait too.
+func boundedStat(stat func(string) (os.FileInfo, error), timeout time.Duration) func(string) (os.FileInfo, error) {
+	var mu sync.Mutex
+	stuck := map[string]bool{}
+	return func(path string) (os.FileInfo, error) {
+		mu.Lock()
+		if stuck[path] {
+			mu.Unlock()
+			return nil, &os.PathError{Op: "stat", Path: path, Err: errMountHung}
+		}
+		mu.Unlock()
+		type answer struct {
+			fi  os.FileInfo
+			err error
+		}
+		done := make(chan answer, 1)
+		go func() {
+			fi, err := stat(path)
+			done <- answer{fi, err}
+		}()
+		select {
+		case a := <-done:
+			return a.fi, a.err
+		case <-time.After(timeout):
+		}
+		mu.Lock()
+		stuck[path] = true
+		mu.Unlock()
+		go func() {
+			<-done
+			mu.Lock()
+			delete(stuck, path)
+			mu.Unlock()
+		}()
+		return nil, &os.PathError{Op: "stat", Path: path, Err: errMountHung}
+	}
+}
+
 // volumeEventer is the part of PodRunner that leaves Events about a volume.
 type volumeEventer interface {
 	VolumeEvent(ctx context.Context, mountpoint, reason, message string, warning bool) error
@@ -73,6 +125,9 @@ type volumeEventer interface {
 type mountRecoverer interface {
 	Recover(ctx context.Context, src FuseSource, mountpoint string) error
 }
+
+// hungKey marks the reported-once key of a stuck mount apart from a dead one.
+const hungKey = "#hung"
 
 // maxRepairs bounds how many volumes are repaired at once: one volume waiting
 // for its dfuse must not hold up the others.
@@ -156,6 +211,13 @@ func (d *Driver) NodeGetVolumeHealth(_ context.Context, req *csi.NodeGetVolumeHe
 		_, err := d.stat(p)
 		if err == nil || os.IsNotExist(err) {
 			continue
+		}
+		if errors.Is(err, errMountHung) {
+			vh.HealthStatuses = append(vh.HealthStatuses, &csi.VolumeHealth_VolumeHealthEntry{
+				Status: csi.VolumeHealthErrorType_INACCESSIBLE, Reason: "MountHung",
+				Message: fmt.Sprintf("%s does not answer within %s: its dfuse is running but stuck (DAOS unreachable, or its fabric connection broke). "+
+					"The mount pod restarts a dfuse stuck longer than its hung-restart time", p, statTimeout)})
+			break
 		}
 		msg := fmt.Sprintf("%s does not answer (%v): its dfuse ended. ", p, err)
 		if serr == nil && s.Remount {
@@ -273,6 +335,7 @@ func (d *Driver) repairVolume(ctx context.Context, id string) {
 		switch {
 		case err == nil:
 			d.setReported(t, false)
+			d.setReported(t+hungKey, false)
 		case os.IsNotExist(err):
 			// the pod went away and its unpublish did not reach us: forget it,
 			// and never make the directory again
@@ -280,7 +343,12 @@ func (d *Driver) repairVolume(ctx context.Context, id string) {
 			d.setReported(t, false)
 			gone = true
 		case errors.Is(err, syscall.ENOTCONN):
+			d.setReported(t+hungKey, false)
 			dead = append(dead, t)
+		case errors.Is(err, errMountHung):
+			d.report(ctx, t+hungKey, s.Mount, "MountHung", fmt.Sprintf("volume %s: %s does not answer within %s; its dfuse is running but stuck "+
+				"(DAOS unreachable, or its fabric connection broke). The mount pod restarts a dfuse stuck longer than its hung-restart time; "+
+				"with remountOnRecover the new mount is then bound again here", id, t, statTimeout))
 		default:
 			klog.InfoS("cannot check volume target", "volume", id, "target", t, "err", err)
 		}

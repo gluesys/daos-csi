@@ -58,6 +58,7 @@ func main() {
 		mountPrio  = flag.String("mount-priority-class", "system-node-critical", "mount pod priority class")
 		pullSecret = flag.String("mount-pull-secrets", "", "image pull secrets for mount pods, comma separated")
 		drainWait  = flag.Duration("mount-drain-wait", 5*time.Minute, "how long a mount pod being deleted waits for pods still using its mount (preStop)")
+		hungAfter  = flag.Duration("mount-hung-restart", 5*time.Minute, "a mount pod kills a dfuse whose mount has not answered a stat for this long, so a new one starts (0 = never)")
 		maxVols    = flag.Int64("max-volumes-per-node", 0, "most DAOS volumes the scheduler places on one node, reported in NodeGetInfo (0: no limit)")
 		fabSubnet  = flag.String("fabric-subnet", "", "IPv4 CIDR holding this node's fabric address: dfuse advertises that address (D_INTERFACE) instead of its interface's first one (node mode)")
 		fabProv    = flag.String("fabric-provider", "", "the system's fabric provider (e.g. ofi+tcp, ofi+verbs;ofi_rxm); verbs takes the interface's RDMA device as D_DOMAIN. Required with --fabric-subnet unless --fabric-domain is given")
@@ -130,7 +131,7 @@ func main() {
 			}
 			cfg.Fuse = &driver.PodRunner{Client: cs, Namespace: *mountNS, NodeName: *nodeID, Image: *mountImage, StagingDir: *stagingDir,
 				AgentDir: *agentDir, Args: extra, Env: fabricEnv, Memory: *mountMem, PriorityClassName: *mountPrio, PullSecrets: secrets, Mounter: m,
-				KubeletDir: *kubeletDir, DrainWait: *drainWait, BlockScaleDown: !*safeEvict}
+				KubeletDir: *kubeletDir, DrainWait: *drainWait, BlockScaleDown: !*safeEvict, HungRestart: *hungAfter}
 			// the autoscaler caps each pod's grace at --max-graceful-termination-sec (600 s by
 			// default); a longer drain wait is cut short there
 			if *safeEvict && *drainWait+30*time.Second > 10*time.Minute {

@@ -19,6 +19,7 @@ package driver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -875,5 +876,88 @@ func TestRepairBindsAMasterBeforeItsSlave(t *testing.T) {
 		if n := strings.Count(strings.Join(fuse.events, "\n"), "Remounted"); n != 2 {
 			t.Fatalf("two Remounted: %v", fuse.events)
 		}
+	}
+}
+
+// A dfuse that is alive but stuck never answers ENOTCONN; its stat blocks. The
+// bounded stat gives up, and does not pile up more blocked stats of that path.
+func TestBoundedStatGivesUpOnAStuckMount(t *testing.T) {
+	release := make(chan struct{})
+	var calls int
+	var mu sync.Mutex
+	stat := boundedStat(func(p string) (os.FileInfo, error) {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		if p == "/stuck" {
+			<-release
+		}
+		return nil, nil
+	}, 50*time.Millisecond)
+	if _, err := stat("/stuck"); !errors.Is(err, errMountHung) {
+		t.Fatalf("a stat that does not return must fail with errMountHung: %v", err)
+	}
+	if _, err := stat("/stuck"); !errors.Is(err, errMountHung) {
+		t.Fatalf("again while the first is still blocked: %v", err)
+	}
+	if _, err := stat("/fine"); err != nil {
+		t.Fatalf("another path is not held up: %v", err)
+	}
+	mu.Lock()
+	if calls != 2 {
+		t.Fatalf("the stuck path must be stat-ed once while blocked, got %d calls in all", calls)
+	}
+	mu.Unlock()
+	close(release)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, err := stat("/stuck"); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("once the blocked stat returned, the path must be checked again")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// A stuck mount is reported once as MountHung, is not treated as dead (nothing is
+// bound over a live dfuse), and does not hold up the repair pass.
+func TestRepairReportsAStuckMountOnce(t *testing.T) {
+	ctx := context.Background()
+	d, fuse, _, targets := healthSetup(t, true)
+	d.stat = func(p string) (os.FileInfo, error) {
+		if p == targets[0] {
+			return nil, &os.PathError{Op: "stat", Path: p, Err: errMountHung}
+		}
+		return nil, nil
+	}
+	starts := fuse.starts
+	d.repairOnce(ctx)
+	d.repairOnce(ctx)
+	if fuse.starts != starts {
+		t.Fatal("a stuck dfuse is not restarted by the plugin: the mount pod does that")
+	}
+	if n := strings.Count(strings.Join(fuse.events, "\n"), "MountHung"); n != 1 {
+		t.Fatalf("one MountHung event while it stays stuck: %v", fuse.events)
+	}
+	d.stat = func(string) (os.FileInfo, error) { return nil, nil }
+	d.repairOnce(ctx)
+	d.stat = func(p string) (os.FileInfo, error) {
+		if p == targets[0] {
+			return nil, &os.PathError{Op: "stat", Path: p, Err: errMountHung}
+		}
+		return nil, nil
+	}
+	d.repairOnce(ctx)
+	if n := strings.Count(strings.Join(fuse.events, "\n"), "MountHung"); n != 2 {
+		t.Fatalf("stuck again after answering: reported again: %v", fuse.events)
+	}
+	resp, err := d.NodeGetVolumeHealth(ctx, &csi.NodeGetVolumeHealthRequest{VolumeId: "pvc-1", VolumePublishPath: targets[0]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hs := resp.GetVolumeHealth().GetHealthStatuses(); len(hs) != 1 || hs[0].GetReason() != "MountHung" {
+		t.Fatalf("health must say MountHung: %v", hs)
 	}
 }

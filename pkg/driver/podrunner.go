@@ -80,10 +80,40 @@ const (
 // evicted. The signal is the fallback: at once for a mount that will not
 // unmount, and after DFUSE_STOP_WAIT seconds (20, under the pod's 30 s grace)
 // for a dfuse that outlives its unmount, as it does while the mount is still
-// bound into a pod. $1 is the mountpoint, the rest are dfuse arguments.
+// bound into a pod.
+//
+// A dfuse can also stay up but stop answering: its pool lost the quorum of its
+// pool service, or its fabric connection broke while the link was down, and it
+// did not recover when DAOS did (a GPU test bed, 2026-12-17: every dfuse stuck until a
+// human restarted them). With DFUSE_HUNG_RESTART > 0 a watchdog stats the mount
+// every DFUSE_HUNG_CHECK seconds (30) and kills dfuse once stats have run out of
+// time (20 s each) for DFUSE_HUNG_RESTART seconds in a row. The loop below then
+// starts a new one; the bound targets are dead mounts after that, which the node
+// plugin binds again for remountOnRecover volumes. A stat that fails at once (not
+// mounted yet, or a dead mount) is not a hang. $1 is the mountpoint, the rest
+// are dfuse arguments.
 const mountScript = `mp="$1"; shift
 pid=
+wd=
+hung="${DFUSE_HUNG_RESTART:-0}"
+watch() {
+  since=
+  while kill -0 "$1" 2>/dev/null; do
+    sleep "${DFUSE_HUNG_CHECK:-30}"
+    timeout -s KILL 20 stat -t "$mp" >/dev/null 2>&1
+    rc=$?
+    if [ $rc -ne 124 ] && [ $rc -ne 137 ]; then since=; continue; fi
+    now=$(date +%s)
+    [ -n "$since" ] || since=$now
+    if [ $((now - since)) -ge "$hung" ]; then
+      echo "dfuse for $mp has not answered a stat for $((now - since))s; killing it so a new one starts" >&2
+      kill -KILL "$1" 2>/dev/null
+      return
+    fi
+  done
+}
 stop() {
+  [ -n "$wd" ] && kill "$wd" 2>/dev/null
   if [ -n "$pid" ]; then
     if fusermount3 -u "$mp" 2>/dev/null; then
       (sleep "${DFUSE_STOP_WAIT:-20}"; kill -TERM "$pid" 2>/dev/null) &
@@ -104,9 +134,11 @@ while :; do
   mkdir -p "$mp"
   dfuse "$@" &
   pid=$!
+  if [ "$hung" -gt 0 ] 2>/dev/null; then watch "$pid" & wd=$!; fi
   wait "$pid"
   echo "dfuse for $mp exited with $?; starting it again in 2s" >&2
-  pid=
+  [ -n "$wd" ] && kill "$wd" 2>/dev/null
+  pid=; wd=
   sleep 2
 done
 `
@@ -168,6 +200,9 @@ type PodRunner struct {
 	PullSecrets       []string
 	Mounter           Mounter
 	Timeout           time.Duration // how long Start waits for the mount; 0 = 90s
+	// HungRestart: the mount pod kills a dfuse whose mount has not answered a stat
+	// for this long, so a new one starts (mountScript); 0 = never
+	HungRestart time.Duration
 	// KubeletDir is kubelet's root on the host. The mount pod sees it read-only
 	// so its preStop hook can tell whether pods still use the mount; "" =
 	// /var/lib/kubelet.
@@ -753,7 +788,7 @@ func (r *PodRunner) podSpec(name string, src FuseSource, mountpoint string, owne
 				Name:    "dfuse",
 				Image:   r.Image,
 				Command: append([]string{"/bin/sh", "-c", mountScript, "dfuse-mount", mountpoint}, args...),
-				Env:     mountPodEnv(r.Env),
+				Env:     mountPodEnv(r.Env, r.HungRestart),
 				Lifecycle: &corev1.Lifecycle{PreStop: &corev1.LifecycleHandler{Exec: &corev1.ExecAction{
 					Command: []string{"/bin/sh", "-c", drainScript, "dfuse-drain", mountpoint, kubelet + "/pods/", fmt.Sprint(int64(drain / time.Second))},
 				}}},
@@ -783,9 +818,13 @@ func (r *PodRunner) podSpec(name string, src FuseSource, mountpoint string, owne
 	}, nil
 }
 
-// mountPodEnv is the dfuse container's environment: the agent socket, then extra NAME=value pairs.
-func mountPodEnv(extra []string) []corev1.EnvVar {
+// mountPodEnv is the dfuse container's environment: the agent socket, the hung-restart
+// time when set, then extra NAME=value pairs.
+func mountPodEnv(extra []string, hung time.Duration) []corev1.EnvVar {
 	env := []corev1.EnvVar{{Name: "DAOS_AGENT_DRPC_DIR", Value: agentDirInPod}}
+	if hung > 0 {
+		env = append(env, corev1.EnvVar{Name: "DFUSE_HUNG_RESTART", Value: fmt.Sprint(int64(hung / time.Second))})
+	}
 	for _, kv := range extra {
 		k, v, _ := strings.Cut(kv, "=")
 		env = append(env, corev1.EnvVar{Name: k, Value: v})

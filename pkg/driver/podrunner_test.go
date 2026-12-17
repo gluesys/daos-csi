@@ -1003,3 +1003,67 @@ func TestNodeGetInfoReportsTheVolumeLimit(t *testing.T) {
 		t.Fatalf("NodeGetInfo = %+v, %v", r, err)
 	}
 }
+
+// A dfuse that stays up but stops answering is killed once stats of its mount ran
+// out for DFUSE_HUNG_RESTART seconds, and the loop starts a new one.
+func TestMountScriptRestartsAStuckDfuse(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	if err := os.Mkdir(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stub := func(name, body string) {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// each dfuse leaves a mark and waits; stat hangs while "stuck" exists
+	stub("dfuse", `n=$(ls "$D" | grep -c '^run')
+touch "$D/run$n"
+while :; do sleep 0.05; done
+`)
+	stub("fusermount3", "exit 0\n")
+	stub("stat", `if [ -e "$D/stuck" ]; then sleep 100; fi
+exit 0
+`)
+	stub("timeout", `shift 3; "$@" & p=$!; ( sleep 0.3; kill -KILL $p 2>/dev/null ) & w=$!; wait $p; rc=$?; kill $w 2>/dev/null; [ $rc -eq 137 ] && exit 137; exit $rc
+`)
+	if err := os.WriteFile(filepath.Join(dir, "stuck"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("/bin/sh", "-c", mountScript, "dfuse-mount", filepath.Join(dir, "mnt"))
+	cmd.Env = append(os.Environ(), "D="+dir, "DFUSE_HUNG_RESTART=1", "DFUSE_HUNG_CHECK=0.2", "DFUSE_STOP_WAIT=1", "PATH="+bin+":"+os.Getenv("PATH"))
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cmd.Process.Signal(syscall.SIGTERM); _ = cmd.Wait() }()
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "run1")); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("a stuck dfuse must be killed and started again")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	// answering again: the new dfuse is left alone
+	if err := os.Remove(filepath.Join(dir, "stuck")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * time.Second)
+	if _, err := os.Stat(filepath.Join(dir, "run3")); err == nil {
+		t.Fatal("a dfuse that answers must not be killed")
+	}
+}
+
+// Without DFUSE_HUNG_RESTART there is no watchdog.
+func TestMountPodEnvCarriesTheHungRestart(t *testing.T) {
+	env := mountPodEnv(nil, 5*time.Minute)
+	if len(env) != 2 || env[1].Name != "DFUSE_HUNG_RESTART" || env[1].Value != "300" {
+		t.Fatalf("hung restart must reach the mount pod in seconds: %v", env)
+	}
+	if env := mountPodEnv(nil, 0); len(env) != 1 {
+		t.Fatalf("0 means no watchdog: %v", env)
+	}
+}
