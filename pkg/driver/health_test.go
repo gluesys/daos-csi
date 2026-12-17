@@ -961,3 +961,32 @@ func TestRepairReportsAStuckMountOnce(t *testing.T) {
 		t.Fatalf("health must say MountHung: %v", hs)
 	}
 }
+
+// Callers that come while a stat of the same path runs share it.
+func TestBoundedStatSharesOneStatPerPath(t *testing.T) {
+	var mu sync.Mutex
+	calls := 0
+	stat := boundedStat(func(string) (os.FileInfo, error) {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		time.Sleep(100 * time.Millisecond)
+		return nil, nil
+	}, time.Second)
+	var wg sync.WaitGroup
+	errs := make(chan error, 5)
+	for range 5 {
+		wg.Add(1)
+		go func() { defer wg.Done(); _, err := stat("/slow"); errs <- err }()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("a slow stat inside the bound answers every caller: %v", err)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("one stat for callers that came together, got %d", calls)
+	}
+}

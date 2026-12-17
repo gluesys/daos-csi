@@ -1067,3 +1067,44 @@ func TestMountPodEnvCarriesTheHungRestart(t *testing.T) {
 		t.Fatalf("0 means no watchdog: %v", env)
 	}
 }
+
+// A stuck mount is not a live one, and the unbounded mount point check is not reached.
+func TestPodRunnerMountedIsFalseForAStuckMount(t *testing.T) {
+	mounts := newFakeMounts()
+	r, _ := newTestPodRunner(mounts)
+	r.stat = func(p string) (os.FileInfo, error) { return nil, &os.PathError{Op: "stat", Path: p, Err: errMountHung} }
+	mp := "/var/lib/daos-csi/mounts/pvc-1"
+	if err := mounts.Mount("dfuse", mp, "fuse", nil); err != nil {
+		t.Fatal(err)
+	}
+	if r.mounted(mp) {
+		t.Fatal("a mount that does not answer must not count as mounted")
+	}
+}
+
+// The repair says whether the mount pod restarts a stuck dfuse: pods made before the
+// watchdog (or with it off) keep their spec.
+func TestHungRestartOfReadsTheMountPod(t *testing.T) {
+	ctx := context.Background()
+	r, cs := newTestPodRunner(newFakeMounts())
+	mp := "/var/lib/daos-csi/mounts/pvc-1"
+	src := FuseSource{Pool: "p", Container: "c"}
+	for _, tc := range []struct {
+		hung time.Duration
+		want time.Duration
+	}{{5 * time.Minute, 5 * time.Minute}, {0, 0}} {
+		r.HungRestart = tc.hung
+		spec, err := r.podSpec(r.PodName(mp), src, mp, "node-a-uid")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = cs.CoreV1().Pods(r.Namespace).Delete(ctx, spec.Name, metav1.DeleteOptions{})
+		if _, err := cs.CoreV1().Pods(r.Namespace).Create(ctx, spec, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := r.HungRestartOf(ctx, mp)
+		if err != nil || got != tc.want {
+			t.Fatalf("hung restart %s: got %s, %v", tc.hung, got, err)
+		}
+	}
+}

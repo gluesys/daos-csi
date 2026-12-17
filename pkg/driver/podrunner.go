@@ -217,7 +217,7 @@ type PodRunner struct {
 	// from serving or a publish handler waiting forever.
 	APITimeout time.Duration
 
-	// stat is os.Stat, replaced in tests to produce ENOTCONN.
+	// stat is sharedStat (bounded), replaced in tests to produce ENOTCONN.
 	stat  func(string) (os.FileInfo, error)
 	mu    sync.Mutex
 	locks map[string]*sync.Mutex
@@ -243,18 +243,20 @@ func (r *PodRunner) PodName(mountpoint string) string {
 	return mountPodPrefix + hex.EncodeToString(h[:10])
 }
 
-// mounted reports a live FUSE mount at mountpoint: mounted, and not a dead one.
+// mounted reports a live FUSE mount at mountpoint: mounted, and neither a dead
+// one nor a stuck one. The bounded stat comes first: the mount point check stats
+// the path too, without a bound, and a stuck dfuse would hold the caller (a publish
+// under its volume lock) for as long as it stays stuck.
 func (r *PodRunner) mounted(mountpoint string) bool {
-	notMnt, err := r.Mounter.IsLikelyNotMountPoint(mountpoint)
-	if err != nil || notMnt {
-		return false
-	}
 	stat := r.stat
 	if stat == nil {
-		stat = os.Stat
+		stat = sharedStat
 	}
-	_, err = stat(mountpoint)
-	return err == nil
+	if _, err := stat(mountpoint); err != nil {
+		return false
+	}
+	notMnt, err := r.Mounter.IsLikelyNotMountPoint(mountpoint)
+	return err == nil && !notMnt
 }
 
 func (r *PodRunner) Start(ctx context.Context, src FuseSource, mountpoint string) error {
@@ -652,6 +654,32 @@ func (r *PodRunner) Recover(ctx context.Context, _ FuseSource, mountpoint string
 		return nil
 	}
 	return r.waitMounted(ctx, name, mountpoint)
+}
+
+// HungRestartOf is how long the mount pod of mountpoint lets its dfuse stay stuck
+// before it kills it (mountScript); 0 when it never does: the pod was made before
+// the watchdog existed or with --mount-hung-restart=0. A pod keeps the spec it was
+// made with until the volume is staged again on a fresh pod.
+func (r *PodRunner) HungRestartOf(ctx context.Context, mountpoint string) (time.Duration, error) {
+	actx, cancel := r.apiContext(ctx)
+	defer cancel()
+	p, err := r.Client.CoreV1().Pods(r.Namespace).Get(actx, r.PodName(mountpoint), metav1.GetOptions{})
+	if err != nil {
+		return 0, err
+	}
+	for _, c := range p.Spec.Containers {
+		if c.Name != "dfuse" {
+			continue
+		}
+		for _, e := range c.Env {
+			if e.Name == "DFUSE_HUNG_RESTART" {
+				if n, err := strconv.Atoi(e.Value); err == nil && n > 0 {
+					return time.Duration(n) * time.Second, nil
+				}
+			}
+		}
+	}
+	return 0, nil
 }
 
 // SyncAutoscalerMark brings the mount pod's AnnSafeToEvict in line with the

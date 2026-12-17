@@ -126,6 +126,9 @@ NodeStageVolume 1.06s(dfuse over ofi+verbs) → Publish → 쓰기·읽기 → U
   - 그러면 스크립트가 dfuse 를 다시 띄운다. 그 뒤는 위 "dfuse 가 죽었을 때"와 같다. `remountOnRecover` 볼륨은 다시 bind 되고, 아니면 `MountLost` 가 남는다.
   - `0` 이면 강제 종료하지 않는다. 바로 실패하는 stat(아직 마운트 전, 죽은 마운트)은 멈춤으로 세지 않는다.
   - DAOS 가 계속 내려가 있으면 새 dfuse 도 붙지 못하고 다시 시도한다. DAOS 가 돌아오면 그다음 dfuse 가 붙는다.
+  - 이 설정은 마운트 파드를 만들 때 들어간다. 플러그인을 올리기 전에 만든 마운트 파드는 볼륨을 다시 stage 할 때까지 감시 루프가 없다.
+    그런 파드에서는 `MountHung` 이벤트가 그 사실을 알리고 손으로 하는 방법을 안내한다(`kubectl exec <마운트 파드> -- pkill -KILL dfuse`; 파드가 새 dfuse 를 띄운다).
+- unpublish·unstage 는 멈춘 마운트도 그대로 unmount 한다.
     이 노드에 배정된 파드가 볼륨을 요청할 때(NodeStage, 또는 staged 상태에서의 NodePublish) 만든다.
   - 기본값은 꺼짐이다. 정적 PV 는 `volumeAttributes.remountOnRecover: "true"` 로 켠다.
 - dfuse 가 비정상 종료(`kill -9`, 종료 유예 초과)하면 컨테이너 핸들이 열린 채 남는다. 그 볼륨을 지우면 operator 가

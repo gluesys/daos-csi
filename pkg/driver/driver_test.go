@@ -932,3 +932,31 @@ func TestStartupRecoveryDoesNotWaitForTheAutoscalerAnnotation(t *testing.T) {
 		t.Fatal("the annotation was never checked")
 	}
 }
+
+// A stuck dfuse under the bind: the pod is being deleted, so the mount has to go
+// all the same.
+func TestUnbindClearsAMountWhoseFuseIsStuck(t *testing.T) {
+	mounts := newFakeMounts()
+	d, err := New(Config{Endpoint: "unix://" + filepath.Join(t.TempDir(), "csi.sock"), NodeID: "node-a",
+		Containers: newFakeCRs(), Namespace: "daos-csi", Mounter: mounts,
+		Fuse: newFakeFuse(), StagingDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(t.TempDir(), "mount")
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := mounts.Mount("src", dst, "", []string{"bind"}); err != nil {
+		t.Fatal(err)
+	}
+	d.stat = func(string) (os.FileInfo, error) {
+		return nil, &os.PathError{Op: "stat", Path: dst, Err: errMountHung}
+	}
+	if err := d.unbind(dst); err != nil {
+		t.Fatalf("unbind on a stuck fuse mount: %v", err)
+	}
+	if len(mounts.mounts) != 0 {
+		t.Fatalf("the stuck mount must be unmounted: %v", mounts.mounts)
+	}
+}

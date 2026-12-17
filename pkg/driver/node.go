@@ -617,9 +617,9 @@ func (d *Driver) unbind(dst string) error {
 			return nil
 		}
 		// ENOTCONN is a dfuse that died under the mount (the node plugin was
-		// restarted, say). The mount is still there and is exactly what has to go,
-		// so this is a reason to unmount, not to give up.
-		if !errors.Is(err, syscall.ENOTCONN) {
+		// restarted, say), errMountHung one that is stuck. The mount is still there
+		// and is exactly what has to go, so this is a reason to unmount, not to give up.
+		if !errors.Is(err, syscall.ENOTCONN) && !errors.Is(err, errMountHung) {
 			return err
 		}
 	}
