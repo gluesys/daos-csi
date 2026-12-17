@@ -366,6 +366,15 @@ func (d *Driver) repairVolume(ctx context.Context, id string) {
 	}
 	var dead []string
 	gone := false
+	// what happens to a stuck dfuse is a property of the volume's mount pod: ask once
+	// per pass (an API call, under the volume lock), and only when a report is due
+	advice := ""
+	hungAdvice := func() string {
+		if advice == "" {
+			advice = d.hungAdvice(ctx, s.Mount)
+		}
+		return advice
+	}
 	for t := range s.Targets {
 		_, err := d.stat(t)
 		switch {
@@ -385,7 +394,7 @@ func (d *Driver) repairVolume(ctx context.Context, id string) {
 			if d.setReported(t+hungKey, true) {
 				msg := fmt.Sprintf("volume %s: %s does not answer within %s; its dfuse is running but stuck "+
 					"(DAOS unreachable, or its fabric connection broke). %s; with remountOnRecover the new mount is then bound again here",
-					id, t, statTimeout, d.hungAdvice(ctx, s.Mount))
+					id, t, statTimeout, hungAdvice())
 				if !d.event(ctx, s.Mount, "MountHung", msg, true) {
 					d.setReported(t+hungKey, false)
 				}

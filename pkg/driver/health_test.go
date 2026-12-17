@@ -990,3 +990,30 @@ func TestBoundedStatSharesOneStatPerPath(t *testing.T) {
 		t.Fatalf("one stat for callers that came together, got %d", calls)
 	}
 }
+
+// countingHung is an eventFuse whose mount pod answers HungRestartOf, counting the calls.
+type countingHung struct {
+	*eventFuse
+	calls int
+}
+
+func (c *countingHung) HungRestartOf(context.Context, string) (time.Duration, error) {
+	c.calls++
+	return 5 * time.Minute, nil
+}
+
+// The mount pod is asked once per pass, however many targets are stuck.
+func TestRepairAsksTheMountPodOncePerVolume(t *testing.T) {
+	ctx := context.Background()
+	d, fuse, _, _ := healthSetup(t, true)
+	ch := &countingHung{eventFuse: fuse}
+	d.cfg.Fuse = ch
+	d.stat = func(p string) (os.FileInfo, error) { return nil, &os.PathError{Op: "stat", Path: p, Err: errMountHung} }
+	d.repairOnce(ctx)
+	if ch.calls != 1 {
+		t.Fatalf("one lookup for two stuck targets, got %d", ch.calls)
+	}
+	if n := strings.Count(strings.Join(fuse.events, "\n"), "MountHung"); n != 2 {
+		t.Fatalf("one MountHung per stuck target: %v", fuse.events)
+	}
+}
