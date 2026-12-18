@@ -92,7 +92,7 @@ func TestResolveFabricRefusals(t *testing.T) {
 
 // The pinned address reaches the mount pod's dfuse next to the agent socket.
 func TestMountPodCarriesTheFabricPin(t *testing.T) {
-	env := mountPodEnv([]string{"D_INTERFACE=172.22.94.40", "D_DOMAIN=ib0"})
+	env := mountPodEnv([]string{"D_INTERFACE=172.22.94.40", "D_DOMAIN=ib0"}, 0)
 	got := map[string]string{}
 	for _, e := range env {
 		got[e.Name] = e.Value
@@ -100,7 +100,7 @@ func TestMountPodCarriesTheFabricPin(t *testing.T) {
 	if got["DAOS_AGENT_DRPC_DIR"] != agentDirInPod || got["D_INTERFACE"] != "172.22.94.40" || got["D_DOMAIN"] != "ib0" || len(env) != 3 {
 		t.Fatalf("%+v", env)
 	}
-	if env := mountPodEnv(nil); len(env) != 1 {
+	if env := mountPodEnv(nil, 0); len(env) != 1 {
 		t.Fatalf("no pin: %+v", env)
 	}
 }

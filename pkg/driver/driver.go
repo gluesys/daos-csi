@@ -84,8 +84,8 @@ type Driver struct {
 
 	cfg Config
 	srv *grpc.Server
-	// stat is os.Stat, replaced in tests to produce the errors a dead FUSE
-	// mount returns.
+	// stat is os.Stat bounded by statTimeout (sharedStat, health.go), replaced in
+	// tests to produce the errors a dead or hung FUSE mount returns.
 	stat func(string) (os.FileInfo, error)
 	// chown and chmod set the volume root owner (rootowner.go); replaced in tests.
 	chown func(string, int, int) error
@@ -143,7 +143,7 @@ func New(cfg Config) (*Driver, error) {
 	if cfg.KubeletDir == "" {
 		cfg.KubeletDir = "/var/lib/kubelet"
 	}
-	return &Driver{cfg: cfg, stat: os.Stat, chown: os.Chown, chmod: os.Chmod, getxattr: getXattr, setxattr: setXattr, mountinfo: "/proc/self/mountinfo",
+	return &Driver{cfg: cfg, stat: sharedStat, chown: os.Chown, chmod: os.Chmod, getxattr: getXattr, setxattr: setXattr, mountinfo: "/proc/self/mountinfo",
 		recoveryRetries: 10, recoveryInterval: 30 * time.Second, roDir: filepath.Join(os.TempDir(), "daos-csi-ro")}, nil
 }
 

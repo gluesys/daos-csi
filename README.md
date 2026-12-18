@@ -116,6 +116,19 @@ NodeStageVolume 1.06s(dfuse over ofi+verbs) → Publish → 쓰기·읽기 → U
     한 마운트의 bind 들은 서로 전파되므로(같은 peer group), 한 번의 마운트로는 두 쪽에 맞출 수 없다.
     서로 다른 peer group 이면 그룹마다 따로 다시 bind 한다. 그룹은 `/proc/self/mountinfo` 의 `shared:N` 으로 가린다. 한 그룹에 올린 마운트는 그 아래 slave 그룹(`master:N`)까지 내려가므로, 닿는 범위에 반대 모드 target 이 있을 때만 거부한다. 전파는 위(master)로나 형제 slave 그룹으로는 가지 않는다. 알 수 없으면 볼륨 전체를 한 그룹으로 본다.
   - 마운트 파드가 사라졌으면(drain, 수동 삭제) 주기 복구도, 플러그인 재시작 때의 복구도 다시 만들지 않는다.
+
+## dfuse 가 살아 있지만 응답하지 않을 때
+- dfuse 가 죽지 않고 멈출 수 있다. 예를 들어 풀 서비스가 정족수를 잃었거나, 링크가 끊긴 사이 dfuse 의 fabric 연결이 망가진 경우다.
+  이때 마운트는 ENOTCONN 이 아니라 응답 없이 멈춘다. 2026-12-17 한 GPU 테스트베드에서는 DAOS 가 돌아온 뒤에도 dfuse 가 스스로 풀리지 않았다.
+- 노드 플러그인의 stat 은 10초에서 끊는다. 멈춘 마운트 하나가 그 노드의 repair 전체나 같은 볼륨의 publish·unpublish 를 붙잡지 않는다.
+  - 마운트 파드에 `MountHung` Event 를 한 번 남기고, `NodeGetVolumeHealth` 는 `INACCESSIBLE`·`MountHung` 을 보고한다.
+- 마운트 파드는 30초마다 마운트를 stat 한다. stat 이 20초 안에 끝나지 않는 상태가 `--mount-hung-restart`(기본 5분, 차트 `csi.mountPod.hungRestart`) 동안 이어지면 dfuse 를 강제 종료한다.
+  - 그러면 스크립트가 dfuse 를 다시 띄운다. 그 뒤는 위 "dfuse 가 죽었을 때"와 같다. `remountOnRecover` 볼륨은 다시 bind 되고, 아니면 `MountLost` 가 남는다.
+  - `0` 이면 강제 종료하지 않는다. 바로 실패하는 stat(아직 마운트 전, 죽은 마운트)은 멈춤으로 세지 않는다.
+  - DAOS 가 계속 내려가 있으면 새 dfuse 도 붙지 못하고 다시 시도한다. DAOS 가 돌아오면 그다음 dfuse 가 붙는다.
+  - 이 설정은 마운트 파드를 만들 때 들어간다. 플러그인을 올리기 전에 만든 마운트 파드는 볼륨을 다시 stage 할 때까지 감시 루프가 없다.
+    그런 파드에서는 `MountHung` 이벤트가 그 사실을 알리고 손으로 하는 방법을 안내한다(`kubectl exec <마운트 파드> -- pkill -KILL dfuse`; 파드가 새 dfuse 를 띄운다).
+- unpublish·unstage 는 멈춘 마운트도 그대로 unmount 한다.
     이 노드에 배정된 파드가 볼륨을 요청할 때(NodeStage, 또는 staged 상태에서의 NodePublish) 만든다.
   - 기본값은 꺼짐이다. 정적 PV 는 `volumeAttributes.remountOnRecover: "true"` 로 켠다.
 - dfuse 가 비정상 종료(`kill -9`, 종료 유예 초과)하면 컨테이너 핸들이 열린 채 남는다. 그 볼륨을 지우면 operator 가
