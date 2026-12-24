@@ -25,3 +25,15 @@ parameters:
   # rootGID: "1001"
   # rootMode: "0770"             # octal
   # rootOwnerFromPVC: "true"     # let PVC annotations csi.daos.gluesys.com/root-uid, root-gid, root-mode set them
+---
+# Agent socket volumes: the node agent's socket directory, read-only, for applications
+# that link libdaos/libdfs themselves. Needs the node plugin's --agent-socket-dir.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: daos-agent
+provisioner: daos.csi.gluesys.com
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+parameters:
+  type: agent-socket

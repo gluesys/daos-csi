@@ -203,6 +203,27 @@ NodeStageVolume 1.06s(dfuse over ofi+verbs) → Publish → 쓰기·읽기 → U
   - 값을 바꾸면 새로 뜨는 마운트 파드부터 적용된다. 떠 있는 마운트 파드는 그대로다.
 - daos-operator 차트에서는 `system.spec.client.fabricSubnet`(차트가 만드는 시스템) 또는 `csi.fabricSubnet` 으로 켠다.
 
+## agent 소켓 볼륨 (`type: agent-socket`)
+libdaos·libdfs 를 직접 쓰는 응용(lmcache-daos 등)은 dfuse 마운트가 아니라 **노드 agent 소켓**만 있으면 된다.
+hostPath 를 못 쓰는 환경(Run:ai 데이터 소스, Pod Security baseline)에서도 붙일 수 있게, 소켓 디렉터리를 PVC 로 준다.
+```yaml
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata: {name: daos-agent}
+provisioner: daos.csi.gluesys.com
+parameters: {type: agent-socket}   # 다른 파라미터는 받지 않는다
+```
+- 컨트롤러는 아무것도 만들지 않는다(DaosContainer 없음, 삭제·확장은 할 일 없음, 스냅샷 거부). 볼륨 ID 는 `agent-socket:<PV 이름>`.
+- 노드 플러그인이 `--agent-socket-dir`(플러그인 안에서 보이는 노드 agent 소켓 디렉터리)을 대상 경로에 **읽기 전용 bind** 한다.
+  소켓 접속은 파일 시스템 쓰기가 아니라 읽기 전용으로도 된다. 파일이 아니라 디렉터리를 묶으므로 agent 가 재시작해 소켓을 다시 만들어도 보인다.
+  `--agent-socket-dir` 없이 뜬 플러그인, 소켓이 없는 노드에서는 마운트가 분명한 오류로 실패한다. 볼륨 상태(`NodeGetVolumeHealth`)도 소켓이 없으면 INACCESSIBLE.
+- 파드는 볼륨을 `/var/run/daos_agent` 에 마운트하거나 `DAOS_AGENT_DRPC_DIR` 을 마운트 경로로 준다(PVC 는 환경변수를 못 넣는다).
+- **소켓만 준다.** 엔진에 닿는 망은 따로다: agent 와 hostNetwork 가 같아야 하고(agent 가 자기 네임스페이스의 인터페이스 이름을 넘긴다),
+  공급자가 tcp 가 아니면 RDMA 장치도 있어야 한다. agent DaemonSet 이 도는 노드에만 소켓이 있으니 파드 배치도 맞춘다.
+- 사실상 노드 디렉터리를 내주는 것인데 PVC 라서 Pod Security 의 hostPath 제한을 받지 않는다. 이 StorageClass 를 쓸 수 있는 네임스페이스는
+  관리자가 정한다(ResourceQuota `<class>.storageclass.storage.k8s.io/persistentvolumeclaims` 등).
+- daos-operator 차트는 `csi.agentSocketVolume` 으로 켠다(노드 플러그인 hostPath·플래그·StorageClass).
+
 ## 알려진 제한 (Phase 2)
 - 노드 플러그인 재시작·업그레이드 중 그 노드의 DAOS PV I/O 가 끊긴다(FUSE). 상태 파일로 드라이버 쪽 dfuse 마운트는 다시 띄우지만,
   **이미 실행 중인 파드 안의 마운트는 돌아오지 않는다**(파드에 묶인 bind 가 죽은 FUSE 를 가리킨다). 그 노드의 DAOS PV 파드를 다시
