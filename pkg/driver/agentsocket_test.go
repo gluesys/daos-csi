@@ -19,6 +19,7 @@ package driver
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -93,7 +94,25 @@ func TestAgentSocketVolumeRefusesOtherParameters(t *testing.T) {
 func TestAgentSocketVolumeBindsTheSocketDirReadOnly(t *testing.T) {
 	ctx := context.Background()
 	fuse, mounts := newFakeFuse(), newFakeMounts()
-	d := newTestDriver(t, newFakeCRs(), fuse, mounts)
+	// the agent directory and the target on one file system: IsLikelyNotMountPoint never sees the bind
+	d, err := New(Config{Endpoint: "unix://" + filepath.Join(t.TempDir(), "csi.sock"), NodeID: "node-a",
+		Containers: newFakeCRs(), Namespace: "daos-csi", Mounter: sameDeviceMounts{mounts}, Fuse: fuse, StagingDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.roDir = t.TempDir()
+	// mountinfo(5) as the fake mounts stand
+	d.mountinfo = filepath.Join(t.TempDir(), "mountinfo")
+	writeMountinfo := func() {
+		var b strings.Builder
+		for target := range mounts.mounts {
+			fmt.Fprintf(&b, "36 35 0:42 / %s rw,relatime shared:1 - tmpfs tmpfs rw\n", strings.ReplaceAll(target, " ", `\040`))
+		}
+		if err := os.WriteFile(d.mountinfo, []byte(b.String()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeMountinfo()
 	id := "agent-socket:pvc-9"
 	target := filepath.Join(t.TempDir(), "mount")
 	pub := &csi.NodePublishVolumeRequest{VolumeId: id, TargetPath: target, StagingTargetPath: t.TempDir(),
@@ -129,7 +148,8 @@ func TestAgentSocketVolumeBindsTheSocketDirReadOnly(t *testing.T) {
 		t.Fatalf("health without a socket: %v", h)
 	}
 
-	// with the socket: the directory is bound read-only even for a writer
+	// with the socket: the directory is bound read-only even for a writer, and read-only
+	// from the start: a private read-only bind first, then that mount onto the target
 	l, err := net.Listen("unix", filepath.Join(dir, agentSocketFile))
 	if err != nil {
 		t.Fatal(err)
@@ -138,14 +158,19 @@ func TestAgentSocketVolumeBindsTheSocketDirReadOnly(t *testing.T) {
 	if _, err := d.NodePublishVolume(ctx, pub); err != nil {
 		t.Fatal(err)
 	}
-	if mounts.mounts[target] != dir || strings.Join(mounts.opts[target], ",") != "bind,ro" {
-		t.Fatalf("mounts: %v %v", mounts.mounts, mounts.opts)
+	if len(mounts.calls) != 2 || !strings.HasPrefix(mounts.calls[0], dir+" -> "+d.roDir+"/") || !strings.HasSuffix(mounts.calls[0], " bind,ro") ||
+		!strings.HasPrefix(mounts.calls[1], d.roDir+"/") || !strings.HasSuffix(mounts.calls[1], " -> "+target+" bind") {
+		t.Fatalf("mount calls: %q", mounts.calls)
 	}
+	if len(mounts.mounts) != 1 || mounts.mounts[target] == "" {
+		t.Fatalf("only the target stays mounted (the private bind goes): %v", mounts.mounts)
+	}
+	writeMountinfo()
 	if h, _ := d.NodeGetVolumeHealth(ctx, &csi.NodeGetVolumeHealthRequest{VolumeId: id, VolumePublishPath: target}); len(h.VolumeHealth.HealthStatuses) != 0 {
 		t.Fatalf("healthy volume reported: %v", h)
 	}
-	if _, err := d.NodePublishVolume(ctx, pub); err != nil || len(mounts.calls) != 1 {
-		t.Fatalf("publish again must be a no-op: %v %v", err, mounts.calls)
+	if _, err := d.NodePublishVolume(ctx, pub); err != nil || len(mounts.calls) != 2 {
+		t.Fatalf("publish again must not stack another bind: %v %q", err, mounts.calls)
 	}
 
 	// unpublish and unstage
@@ -154,6 +179,9 @@ func TestAgentSocketVolumeBindsTheSocketDirReadOnly(t *testing.T) {
 	}
 	if _, ok := mounts.mounts[target]; ok {
 		t.Fatal("still bound")
+	}
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Fatalf("one unpublish removes the target: %v", err)
 	}
 	if _, err := d.NodeUnstageVolume(ctx, &csi.NodeUnstageVolumeRequest{VolumeId: id, StagingTargetPath: pub.StagingTargetPath}); err != nil {
 		t.Fatal(err)

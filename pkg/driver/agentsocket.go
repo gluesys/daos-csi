@@ -18,6 +18,7 @@ limitations under the License.
 package driver
 
 import (
+	"bufio"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -93,15 +94,54 @@ func (d *Driver) agentSocketReady() error {
 
 // publishAgentSocket binds the agent socket directory into the pod, read-only
 // whatever the pod asked: connecting to a socket is not a write to its file
-// system, and nothing else there is the pod's to change.
+// system, and nothing else there is the pod's to change (a pod that could
+// write there could remove the socket every DAOS client on the node uses).
+//
+// The mount must be read-only from the start: kubelet's directory propagates
+// to the host, and a bind followed by a read-only remount would reach the host
+// (and the pod) writable. bindOver makes the read-only bind at a private path
+// first and binds that. Whether the target is already mounted is read from
+// mountinfo: the agent directory and the target may share a file system, where
+// IsLikelyNotMountPoint sees no mount and a repeated publish would stack binds.
 func (d *Driver) publishAgentSocket(req *csi.NodePublishVolumeRequest) (*csi.NodePublishVolumeResponse, error) {
 	if err := d.agentSocketReady(); err != nil {
 		return nil, err
 	}
-	if err := d.bind(d.cfg.AgentSocketDir, req.GetTargetPath(), true); err != nil {
-		return nil, status.Errorf(codes.Internal, "bind %s -> %s: %v", d.cfg.AgentSocketDir, req.GetTargetPath(), err)
+	dst := req.GetTargetPath()
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		return nil, status.Errorf(codes.Internal, "create %s: %v", dst, err)
+	}
+	mounted, err := d.mountedAt(dst)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "is %s mounted: %v", dst, err)
+	}
+	if mounted {
+		return &csi.NodePublishVolumeResponse{}, nil
+	}
+	if err := d.bindOver(d.cfg.AgentSocketDir, dst, true); err != nil {
+		return nil, status.Errorf(codes.Internal, "bind %s -> %s: %v", d.cfg.AgentSocketDir, dst, err)
 	}
 	return &csi.NodePublishVolumeResponse{}, nil
+}
+
+// mountedAt reports whether something is mounted exactly at path, from
+// mountinfo(5); without a readable mountinfo, from IsLikelyNotMountPoint.
+func (d *Driver) mountedAt(path string) (bool, error) {
+	f, err := os.Open(d.mountinfo)
+	if err != nil {
+		notMnt, err := d.cfg.Mounter.IsLikelyNotMountPoint(path)
+		return !notMnt, err
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) >= 5 && strings.ReplaceAll(fields[4], `\040`, " ") == path {
+			return true, nil
+		}
+	}
+	return false, sc.Err()
 }
 
 // agentSocketHealth reports the volume inaccessible while the socket is gone.
