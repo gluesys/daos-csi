@@ -63,10 +63,11 @@ func main() {
 		fabSubnet  = flag.String("fabric-subnet", "", "IPv4 CIDR holding this node's fabric address: dfuse advertises that address (D_INTERFACE) instead of its interface's first one (node mode)")
 		fabProv    = flag.String("fabric-provider", "", "the system's fabric provider (e.g. ofi+tcp, ofi+verbs;ofi_rxm); verbs takes the interface's RDMA device as D_DOMAIN. Required with --fabric-subnet unless --fabric-domain is given")
 		fabDomain  = flag.String("fabric-domain", "", "D_DOMAIN for the pinned address; default the interface (tcp) or its RDMA device (verbs)")
+		agentSock  = flag.String("agent-socket-dir", "", "the node agent's socket directory as mounted in this container, for StorageClass type agent-socket volumes (node mode; empty: none served)")
 		safeEvict  = flag.Bool("mount-safe-to-evict", true, "mark mount pods cluster-autoscaler.kubernetes.io/safe-to-evict so the autoscaler can scale down a node with DAOS volumes (false: such nodes are kept)")
 	)
 	flag.Parse()
-	cfg := driver.Config{Name: *name, NodeID: *nodeID, Mode: driver.Mode(*mode), Endpoint: *endpoint, Namespace: *namespace, StagingDir: *stagingDir, KubeletDir: *kubeletDir, MaxVolumesPerNode: *maxVols}
+	cfg := driver.Config{Name: *name, NodeID: *nodeID, Mode: driver.Mode(*mode), Endpoint: *endpoint, Namespace: *namespace, StagingDir: *stagingDir, KubeletDir: *kubeletDir, MaxVolumesPerNode: *maxVols, AgentSocketDir: *agentSock}
 	if *maxVols < 0 {
 		klog.Fatal("--max-volumes-per-node must not be negative")
 	}

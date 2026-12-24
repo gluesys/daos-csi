@@ -107,6 +107,13 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 			return nil, status.Errorf(codes.InvalidArgument, "unsupported access mode %s", c.GetAccessMode().GetMode())
 		}
 	}
+	switch req.GetParameters()[ParamType] {
+	case "":
+	case TypeAgentSocket:
+		return d.createAgentSocketVolume(req)
+	default:
+		return nil, status.Errorf(codes.InvalidArgument, "StorageClass parameter %s must be empty (a DAOS container) or %q, not %q", ParamType, TypeAgentSocket, req.GetParameters()[ParamType])
+	}
 	remount, err := boolParam(req.GetParameters(), ParamRemountOnRecover)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
@@ -301,6 +308,9 @@ func (d *Driver) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest)
 	if id == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume id is required")
 	}
+	if isAgentSocketVolume(id) {
+		return &csi.DeleteVolumeResponse{}, nil // nothing was created
+	}
 	// the external-provisioner does not pass the volume context here; the CR
 	// namespace comes from the driver default unless encoded as ns/name
 	ns, name := d.cfg.Namespace, id
@@ -332,6 +342,15 @@ func (d *Driver) ValidateVolumeCapabilities(ctx context.Context, req *csi.Valida
 	}
 	if len(req.GetVolumeCapabilities()) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "volume capabilities are required")
+	}
+	if isAgentSocketVolume(req.GetVolumeId()) {
+		for _, c := range req.GetVolumeCapabilities() {
+			if c.GetBlock() != nil {
+				return &csi.ValidateVolumeCapabilitiesResponse{Message: "block volumes are not supported"}, nil
+			}
+		}
+		return &csi.ValidateVolumeCapabilitiesResponse{Confirmed: &csi.ValidateVolumeCapabilitiesResponse_Confirmed{
+			VolumeContext: req.GetVolumeContext(), VolumeCapabilities: req.GetVolumeCapabilities(), Parameters: req.GetParameters()}}, nil
 	}
 	ns, name := d.splitID(req.GetVolumeId())
 	if v := req.GetVolumeContext()[ctxNamespace]; v != "" {
@@ -413,6 +432,9 @@ func (d *Driver) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshotRequ
 	name, src := req.GetName(), req.GetSourceVolumeId()
 	if name == "" || src == "" {
 		return nil, status.Error(codes.InvalidArgument, "name and source volume id are required")
+	}
+	if isAgentSocketVolume(src) {
+		return nil, status.Errorf(codes.InvalidArgument, "volume %s is an agent socket volume: there is no data to snapshot", src)
 	}
 	ns, cont := d.splitID(src)
 	c, err := d.cfg.Containers.GetContainer(ctx, ns, cont)
@@ -580,6 +602,10 @@ func (d *Driver) ControllerExpandVolume(ctx context.Context, req *csi.Controller
 	}
 	if lim := req.GetCapacityRange().GetLimitBytes(); lim > 0 && lim < want {
 		return nil, status.Errorf(codes.InvalidArgument, "limit %d is below required %d", lim, want)
+	}
+	if isAgentSocketVolume(id) {
+		// its size means nothing: let a resize of the claim through
+		return &csi.ControllerExpandVolumeResponse{CapacityBytes: want, NodeExpansionRequired: false}, nil
 	}
 	ns, name := d.splitID(id)
 	found, err := d.cfg.Containers.ExpandContainer(ctx, ns, name, want)

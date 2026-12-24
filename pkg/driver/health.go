@@ -226,6 +226,9 @@ func (d *Driver) NodeGetVolumeHealth(_ context.Context, req *csi.NodeGetVolumeHe
 	if id == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume id is required")
 	}
+	if isAgentSocketVolume(id) {
+		return d.agentSocketHealth(id), nil
+	}
 	s, serr := d.loadState(id)
 	var paths []string
 	if p := req.GetVolumePublishPath(); p != "" {

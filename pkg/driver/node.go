@@ -266,6 +266,10 @@ func (d *Driver) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRe
 	if req.GetVolumeCapability().GetBlock() != nil {
 		return nil, status.Error(codes.InvalidArgument, "block volumes are not supported")
 	}
+	if isAgentSocketVolume(id) {
+		// nothing to start: publish binds the node's socket directory
+		return &csi.NodeStageVolumeResponse{}, nil
+	}
 	vc := req.GetVolumeContext()
 	pool, cont := vc[ctxPool], vc[ctxContainer]
 	if vc[ctxPoolUUID] != "" && vc[ctxContUUID] != "" {
@@ -320,6 +324,9 @@ func (d *Driver) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstageVolu
 	if id == "" || req.GetStagingTargetPath() == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume id and staging target path are required")
 	}
+	if isAgentSocketVolume(id) {
+		return &csi.NodeUnstageVolumeResponse{}, nil
+	}
 	d.lockVolume(id)
 	defer d.unlockVolume(id)
 	// Only versions before the fix bound the staging path; unbind tolerates "not mounted".
@@ -353,6 +360,13 @@ func (d *Driver) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolu
 	}
 	d.lockVolume(id)
 	defer d.unlockVolume(id)
+	if isAgentSocketVolume(id) {
+		resp, err := d.publishAgentSocket(req)
+		if err == nil {
+			klog.InfoS("published agent socket", "volume", id, "target", req.GetTargetPath(), "source", d.cfg.AgentSocketDir)
+		}
+		return resp, err
+	}
 	mnt := d.stagePath(id)
 	if !d.cfg.Fuse.Running(mnt) {
 		// plugin restarted and recovery did not bring it back: try once more from state

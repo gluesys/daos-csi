@@ -74,6 +74,9 @@ type Config struct {
 	// more DAOS volumes on a node than this (0: no limit). In mount pod mode
 	// every volume is one more pod on the node (ADR-csi-002 open question 5).
 	MaxVolumesPerNode int64
+	// AgentSocketDir is the node agent's socket directory as this process sees it,
+	// for agent socket volumes (agentsocket.go); empty serves none.
+	AgentSocketDir string
 }
 
 // Driver is the gRPC server for the three CSI services.
