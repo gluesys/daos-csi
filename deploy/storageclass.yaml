@@ -28,6 +28,8 @@ parameters:
 ---
 # Agent socket volumes: the node agent's socket directory, read-only, for applications
 # that link libdaos/libdfs themselves. Needs the node plugin's --agent-socket-dir.
+# Pods mount the claim with persistentVolumeClaim.readOnly: true (on an SELinux node the
+# relabel of a volume not marked so fails on the read-only mount).
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata:

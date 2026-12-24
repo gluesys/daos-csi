@@ -218,6 +218,15 @@ parameters: {type: agent-socket}   # 다른 파라미터는 받지 않는다
   소켓 접속은 파일 시스템 쓰기가 아니라 읽기 전용으로도 된다. 파일이 아니라 디렉터리를 묶으므로 agent 가 재시작해 소켓을 다시 만들어도 보인다.
   `--agent-socket-dir` 없이 뜬 플러그인, 소켓이 없는 노드에서는 마운트가 분명한 오류로 실패한다. 볼륨 상태(`NodeGetVolumeHealth`)도 소켓이 없으면 INACCESSIBLE.
 - 파드는 볼륨을 `/var/run/daos_agent` 에 마운트하거나 `DAOS_AGENT_DRPC_DIR` 을 마운트 경로로 준다(PVC 는 환경변수를 못 넣는다).
+- 파드의 PVC 볼륨에 **`readOnly: true`** 를 준다(`volumes[].persistentVolumeClaim.readOnly`).
+  SELinux 가 켜진 노드에서 kubelet 은 읽기 전용으로 표시되지 않은 볼륨을 런타임에 relabel 시키는데, 이 볼륨은 읽기 전용 bind 라
+  실패하고(`relabel failed ...: read-only file system`) 컨테이너가 만들어지지 않는다. relabel 을 하지 않으므로 소켓은 노드의 라벨 그대로다:
+  SELinux 가 enforcing 이면 hostPath 로 받을 때와 같이 정책이 접근을 허용해야 한다.
+  ```yaml
+  volumes:
+    - name: agent
+      persistentVolumeClaim: {claimName: daos-agent, readOnly: true}
+  ```
 - **소켓만 준다.** 엔진에 닿는 망은 따로다: agent 와 hostNetwork 가 같아야 하고(agent 가 자기 네임스페이스의 인터페이스 이름을 넘긴다),
   공급자가 tcp 가 아니면 RDMA 장치도 있어야 한다. agent DaemonSet 이 도는 노드에만 소켓이 있으니 파드 배치도 맞춘다.
 - 사실상 노드 디렉터리를 내주는 것인데 PVC 라서 Pod Security 의 hostPath 제한을 받지 않는다. 이 StorageClass 를 쓸 수 있는 네임스페이스는
