@@ -84,8 +84,7 @@ const (
 //
 // A dfuse can also stay up but stop answering: its pool lost the quorum of its
 // pool service, or its fabric connection broke while the link was down, and it
-// did not recover when DAOS did (a GPU test bed, 2026-12-17: every dfuse stuck until a
-// human restarted them). With DFUSE_HUNG_RESTART > 0 a watchdog stats the mount
+// may not recover when DAOS does. With DFUSE_HUNG_RESTART > 0 a watchdog stats the mount
 // every DFUSE_HUNG_CHECK seconds (30) and kills dfuse once stats have run out of
 // time (20 s each) for DFUSE_HUNG_RESTART seconds in a row. The loop below then
 // starts a new one; the bound targets are dead mounts after that, which the node

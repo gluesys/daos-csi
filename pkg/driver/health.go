@@ -64,10 +64,9 @@ const (
 // statTimeout bounds one stat of a mount. A dfuse that is alive but stuck -- its
 // pool lost the quorum of its pool service, or its fabric connection broke while
 // the link was down -- does not end, so its mount never answers ENOTCONN: a stat
-// of it blocks until dfuse answers, which may be never (a GPU test bed, 2026-12-17: every
-// dfuse on the cluster stuck for 6 h). Unbounded, that stat held the volume lock
-// and the repair pass that waits for every volume, so one stuck mount stopped
-// the repair of all of them.
+// of it blocks until dfuse answers, which may be never.
+// Unbounded, that stat held the volume lock and the repair pass that waits for
+// every volume, so one stuck mount stopped the repair of all of them.
 var statTimeout = 10 * time.Second
 
 // errMountHung is what a bounded stat returns when the mount did not answer in time.

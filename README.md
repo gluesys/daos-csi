@@ -119,7 +119,7 @@ NodeStageVolume 1.06s(dfuse over ofi+verbs) → Publish → 쓰기·읽기 → U
 
 ## dfuse 가 살아 있지만 응답하지 않을 때
 - dfuse 가 죽지 않고 멈출 수 있다. 예를 들어 풀 서비스가 정족수를 잃었거나, 링크가 끊긴 사이 dfuse 의 fabric 연결이 망가진 경우다.
-  이때 마운트는 ENOTCONN 이 아니라 응답 없이 멈춘다. 2026-12-17 한 GPU 테스트베드에서는 DAOS 가 돌아온 뒤에도 dfuse 가 스스로 풀리지 않았다.
+  이때 마운트는 ENOTCONN 이 아니라 응답 없이 멈춘다. DAOS 가 돌아온 뒤에도 dfuse 가 스스로 풀리지 않을 수 있다.
 - 노드 플러그인의 stat 은 10초에서 끊는다. 멈춘 마운트 하나가 그 노드의 repair 전체나 같은 볼륨의 publish·unpublish 를 붙잡지 않는다.
   - 마운트 파드에 `MountHung` Event 를 한 번 남기고, `NodeGetVolumeHealth` 는 `INACCESSIBLE`·`MountHung` 을 보고한다.
 - 마운트 파드는 30초마다 마운트를 stat 한다. stat 이 20초 안에 끝나지 않는 상태가 `--mount-hung-restart`(기본 5분, 차트 `csi.mountPod.hungRestart`) 동안 이어지면 dfuse 를 강제 종료한다.
