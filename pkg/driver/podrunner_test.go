@@ -1060,10 +1060,10 @@ exit 0
 // Without DFUSE_HUNG_RESTART there is no watchdog.
 func TestMountPodEnvCarriesTheHungRestart(t *testing.T) {
 	env := mountPodEnv(nil, 5*time.Minute)
-	if len(env) != 2 || env[1].Name != "DFUSE_HUNG_RESTART" || env[1].Value != "300" {
+	if len(env) != 3 || env[2].Name != "DFUSE_HUNG_RESTART" || env[2].Value != "300" {
 		t.Fatalf("hung restart must reach the mount pod in seconds: %v", env)
 	}
-	if env := mountPodEnv(nil, 0); len(env) != 1 {
+	if env := mountPodEnv(nil, 0); len(env) != 2 {
 		t.Fatalf("0 means no watchdog: %v", env)
 	}
 }

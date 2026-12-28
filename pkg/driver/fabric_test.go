@@ -97,10 +97,10 @@ func TestMountPodCarriesTheFabricPin(t *testing.T) {
 	for _, e := range env {
 		got[e.Name] = e.Value
 	}
-	if got["DAOS_AGENT_DRPC_DIR"] != agentDirInPod || got["D_INTERFACE"] != "172.22.94.40" || got["D_DOMAIN"] != "ib0" || len(env) != 3 {
+	if got["DAOS_AGENT_DRPC_DIR"] != agentDirInPod || got["D_INTERFACE"] != "172.22.94.40" || got["D_DOMAIN"] != "ib0" || got["D_CLIENT_METRICS_REGISTER"] != "0" || len(env) != 4 {
 		t.Fatalf("%+v", env)
 	}
-	if env := mountPodEnv(nil, 0); len(env) != 1 {
+	if env := mountPodEnv(nil, 0); len(env) != 2 {
 		t.Fatalf("no pin: %+v", env)
 	}
 }
