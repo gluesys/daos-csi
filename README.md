@@ -232,6 +232,8 @@ parameters: {type: agent-socket}   # 다른 파라미터는 받지 않는다
 - 사실상 노드 디렉터리를 내주는 것인데 PVC 라서 Pod Security 의 hostPath 제한을 받지 않는다. 이 StorageClass 를 쓸 수 있는 네임스페이스는
   관리자가 정한다(ResourceQuota `<class>.storageclass.storage.k8s.io/persistentvolumeclaims` 등).
 - daos-operator 차트는 `csi.agentSocketVolume` 으로 켠다(노드 플러그인 hostPath·플래그·StorageClass).
+- 노드 agent 의 텔레메트리(`spec.clientAgent.telemetry`)를 켰으면 소켓을 받는 파드에 `D_CLIENT_METRICS_REGISTER=0` 을 준다. agent 와 IPC
+  이름공간이 달라, 없으면 DAOS 프로세스마다 공유 메모리 조각이 남고 agent 가 지우지 못한다(마운트 파드에는 드라이버가 넣는다).
 
 ## 알려진 제한 (Phase 2)
 - 노드 플러그인 재시작·업그레이드 중 그 노드의 DAOS PV I/O 가 끊긴다(FUSE). 상태 파일로 드라이버 쪽 dfuse 마운트는 다시 띄우지만,

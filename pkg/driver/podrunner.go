@@ -845,10 +845,16 @@ func (r *PodRunner) podSpec(name string, src FuseSource, mountpoint string, owne
 	}, nil
 }
 
-// mountPodEnv is the dfuse container's environment: the agent socket, the hung-restart
-// time when set, then extra NAME=value pairs.
+// mountPodEnv is the dfuse container's environment: the agent socket, client metrics
+// registration off, the hung-restart time when set, then extra NAME=value pairs.
+//
+// With telemetry on, the node agent tells its clients to publish metrics in SysV shared
+// memory and to leave the segments for the agent to remove. The agent runs in the
+// host's IPC namespace and the mount pod does not, so it could neither read nor remove
+// them, and every dfuse started in the pod would leave some behind. dfuse does not
+// override a variable that is already set.
 func mountPodEnv(extra []string, hung time.Duration) []corev1.EnvVar {
-	env := []corev1.EnvVar{{Name: "DAOS_AGENT_DRPC_DIR", Value: agentDirInPod}}
+	env := []corev1.EnvVar{{Name: "DAOS_AGENT_DRPC_DIR", Value: agentDirInPod}, {Name: "D_CLIENT_METRICS_REGISTER", Value: "0"}}
 	if hung > 0 {
 		env = append(env, corev1.EnvVar{Name: "DFUSE_HUNG_RESTART", Value: fmt.Sprint(int64(hung / time.Second))})
 	}
